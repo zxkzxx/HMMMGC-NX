@@ -10,7 +10,7 @@ Native Nintendo Switch port of **Harvest Moon: Magical Melody** (GameCube, NTSC-
 
 ## Features
 
-- **Native AArch64 static recompilation** -- game code is translated to C++ ahead of time and runs natively on Switch with no emulator in between
+- **Native AArch64 static recompilation**: -- game code is translated to C++ ahead of time and runs natively on Switch with no emulator in between
 - **Native 720p (1280x720)** rendering via **deko3d** (`Aurora` GX backend)
 - **Native 30 FPS**
 - **Native AX DSP audio**
@@ -20,7 +20,7 @@ Native Nintendo Switch port of **Harvest Moon: Magical Melody** (GameCube, NTSC-
 ## Hardware & Tested On
 
 > [!WARNING]
-> This port has **not** been tested from start to finish yet. Expect bugs, occasional crashes, and performance issues in untested areas or scenes—please keep a backup of your saves (`.gci`).
+> This port has **not** been tested from start to finish yet. Expect bugs, occasional crashes, and performance issues in untested areas or scenes. Please keep a backup of your saves (`.gci`).
 
 - **Tested on Nintendo Switch Lite (Handheld mode)** only.
 - Docked mode and other Nintendo Switch revisions have not been tested yet.
