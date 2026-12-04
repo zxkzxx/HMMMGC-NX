@@ -8,7 +8,7 @@ set(CMAKE_CXX_LINK_GROUP_USING_RESCAN "LINKER:--start-group" "LINKER:--end-group
 
 
 set(HMMMGC_DAWN_SRC "${HMMMGC_ROOT}/deps/dawn_src")
-set(HMMMGC_DAWN_BUILD "${HMMMGC_ROOT}/stage4c_dawn/build/_deps/dawn-build")
+set(HMMMGC_DAWN_BUILD "${HMMMGC_ROOT}/switch/dawn/build/_deps/dawn-build")
 set(HMMMGC_DAWN_GEN_INC "${HMMMGC_DAWN_BUILD}/gen/include")
 
 file(GLOB_RECURSE _hmmmgc_tint_libs
@@ -47,7 +47,7 @@ if(NOT TARGET dawn::webgpu_dawn)
 endif()
 
 # Pakai ulang uamlib yang sudah dibangun di Tahap 4B
-file(GLOB_RECURSE _hmmmgc_uam_a "${HMMMGC_ROOT}/stage4b_uam/build/*uam*.a")
+file(GLOB_RECURSE _hmmmgc_uam_a "${HMMMGC_ROOT}/switch/uam/build/*uam*.a")
 if(_hmmmgc_uam_a AND NOT TARGET uamlib)
     list(GET _hmmmgc_uam_a 0 _uam_lib_path)
     add_library(uamlib STATIC IMPORTED GLOBAL)

@@ -65,14 +65,14 @@ source env_switch.sh
 ./run_translate.sh
 
 # 2. Configure & build stages in order using $DEVKITPRO/cmake/Switch.cmake:
-#    stage4b_uam -> stage4c_dawn -> stage4d_gfxtest (cos_switch_deko) ->
-#    stage5_sdltest -> stage6_hmmmgc -> stage6b_runtime -> stage6c_nro (hmmmgc_nro)
+#    switch/uam -> switch/dawn -> switch/deko_lib (cos_switch_deko) ->
+#    switch/sdl3 -> switch/game -> switch/runtime -> switch/nro (hmmmgc_nro)
 cmake -S <stage_dir> -B <stage_dir>/build -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"
 cmake --build <stage_dir>/build -j 4
 
 # Final NRO target:
-cmake --build stage6c_nro/build --target hmmmgc_nro -j 4
-# Output: stage6c_nro/build/hmmmgc-nx.nro
+cmake --build switch/nro/build --target hmmmgc_nro -j 4
+# Output: switch/nro/build/hmmmgc-nx.nro
 ```
 
 ## Support & Issues
