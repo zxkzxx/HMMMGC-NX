@@ -319,7 +319,7 @@ uint32_t convert_mixer_control(uint16_t mixer_control, const ProgramVersion& ver
 // scale (bits 4-5).
 class Accelerator {
 public:
-    explicit Accelerator(ParameterBlock& block) : block_(block) {
+    explicit Accelerator(ParameterBlock& block) : block_(block), aram_(audio_memory::data()) {
         start_address_ = join(block.addresses.loop_address_high, block.addresses.loop_address_low) & ADDRESS_MASK;
         end_address_ = join(block.addresses.end_address_high, block.addresses.end_address_low) & ADDRESS_MASK;
         current_address_ =
@@ -364,7 +364,7 @@ public:
                 } else if ((end_address_ & 0xF) == 0x1 && current_address_ == end_address_ - 1) {
                     current_address_ = start_address_;
                 } else if ((current_address_ & 15) == 0) {
-                    pred_scale_ = audio_memory::read8((current_address_ & ~15u) >> 1);
+                    pred_scale_ = aram_[((current_address_ & ~15u) >> 1) & (audio_memory::SIZE - 1)];
                     current_address_ += 2;
                     step += 2;
                 }
@@ -409,14 +409,14 @@ private:
     uint16_t current_raw_sample() const {
         switch (format_ & 0x3) {
             case 0: {  // 4 bits
-                const uint8_t byte = audio_memory::read8(current_address_ >> 1);
+                const uint8_t byte = aram_[(current_address_ >> 1) & (audio_memory::SIZE - 1)];
                 return (current_address_ & 1) ? (byte & 0xF) : (byte >> 4);
             }
             case 1:  // 8 bits
-                return audio_memory::read8(current_address_);
+                return aram_[current_address_ & (audio_memory::SIZE - 1)];
             case 2:  // 16 bits
-                return static_cast<uint16_t>((audio_memory::read8(current_address_ * 2) << 8) |
-                                             audio_memory::read8(current_address_ * 2 + 1));
+                return static_cast<uint16_t>((aram_[(current_address_ * 2) & (audio_memory::SIZE - 1)] << 8) |
+                                             aram_[(current_address_ * 2 + 1) & (audio_memory::SIZE - 1)]);
             default:
                 return 0;
         }
@@ -441,6 +441,7 @@ private:
     }
 
     ParameterBlock& block_;
+    const uint8_t* aram_ = nullptr;
     uint32_t start_address_ = 0;
     uint32_t end_address_ = 0;
     uint32_t current_address_ = 0;
@@ -474,21 +475,14 @@ void convert_rate(Accelerator& accelerator, ParameterBlock& block, int16_t* outp
     uint32_t index = 4;
     for (uint32_t i = 0; i < count; ++i) {
         position += ratio;
-        while (position >= 0x10000) {
-            history[index++ & 3] = accelerator.read_sample();
-            position -= 0x10000;
+        while (position >= 0x10000u) {
+            history[index++ & 3u] = accelerator.read_sample();
+            position -= 0x10000u;
         }
-        const uint16_t fraction = position & 0xFFFF;
-        if (fraction != 0) {
-            const int32_t first = history[index++ & 3];
-            const int32_t second = history[index++ & 3];
-            const uint16_t complement = static_cast<uint16_t>(-fraction);
-            output[i] = static_cast<int16_t>((first * complement + second * fraction) >> 16);
-            index += 2;
-        } else {
-            output[i] = history[index++ & 3];
-            index += 3;
-        }
+        const int32_t first = history[index & 3u];
+        const int32_t second = history[(index + 1u) & 3u];
+        const int32_t frac = static_cast<int32_t>(position & 0xFFFFu);
+        output[i] = static_cast<int16_t>((first * (0x10000 - frac) + second * frac) >> 16);
     }
     last[3] = history[--index & 3];
     last[2] = history[--index & 3];
@@ -502,10 +496,21 @@ void convert_rate(Accelerator& accelerator, ParameterBlock& block, int16_t* outp
 void mix_into(int32_t* __restrict buffer, const int16_t* __restrict samples, uint32_t count, Volume& volume, int16_t& last_mixed, bool ramp) {
     uint16_t vol = volume.volume;
     if (!ramp || volume.delta == 0) {
-        const int64_t v = vol;
+        const int32_t v = vol;
+        if (v == 0) {
+            last_mixed = 0;
+            return;
+        }
+        if (v <= 0x8000) {
+            for (uint32_t i = 0; i < count; ++i) {
+                buffer[i] += (int32_t{samples[i]} * v) >> 15;
+            }
+            last_mixed = static_cast<int16_t>((int32_t{samples[count - 1]} * v) >> 15);
+            return;
+        }
         int16_t last = last_mixed;
         for (uint32_t i = 0; i < count; ++i) {
-            last = clamp_to_16_bits((int64_t{samples[i]} * v) >> 15);
+            last = clamp_to_16_bits((int32_t{samples[i]} * v) >> 15);
             buffer[i] += last;
         }
         last_mixed = last;
@@ -514,7 +519,7 @@ void mix_into(int32_t* __restrict buffer, const int16_t* __restrict samples, uin
     const uint16_t delta = volume.delta;
     int16_t last = last_mixed;
     for (uint32_t i = 0; i < count; ++i) {
-        last = clamp_to_16_bits((int64_t{samples[i]} * vol) >> 15);
+        last = clamp_to_16_bits((int32_t{samples[i]} * int32_t{vol}) >> 15);
         buffer[i] += last;
         vol = static_cast<uint16_t>(vol + delta);
     }
@@ -534,10 +539,17 @@ void play_millisecond(ParameterBlock& block, const MixBuffers& buffers, uint32_t
     accelerator.store();
 
     // The volume envelope (signed on the GameCube).
-    for (uint32_t i = 0; i < COUNT; ++i) {
-        samples[i] = clamp_to_16_bits((int32_t{samples[i]} * block.volume_envelope.current) >> 15);
-        block.volume_envelope.current =
-            static_cast<int16_t>(block.volume_envelope.current + block.volume_envelope.delta);
+    if (block.volume_envelope.delta == 0 && block.volume_envelope.current > -32768) {
+        const int32_t env = block.volume_envelope.current;
+        for (uint32_t i = 0; i < COUNT; ++i) {
+            samples[i] = static_cast<int16_t>((int32_t{samples[i]} * env) >> 15);
+        }
+    } else {
+        for (uint32_t i = 0; i < COUNT; ++i) {
+            samples[i] = clamp_to_16_bits((int32_t{samples[i]} * block.volume_envelope.current) >> 15);
+            block.volume_envelope.current =
+                static_cast<int16_t>(block.volume_envelope.current + block.volume_envelope.delta);
+        }
     }
 
     if (block.low_pass_filter.on != 0) {
@@ -548,33 +560,20 @@ void play_millisecond(ParameterBlock& block, const MixBuffers& buffers, uint32_t
         }
     }
 
-    struct Destination {
-        uint32_t mix_bit;
-        uint32_t ramp_bit;
-        int32_t* buffer;
-        Volume& volume;
-        int16_t& last_mixed;
-    };
     Mixer& mixer = block.mixer;
     LastSamples& last = block.last_mixed;
-    const Destination destinations[] = {
-        {MIX_MAIN_LEFT, MIX_MAIN_LEFT_RAMP, buffers.main_left, mixer.main_left, last.main_left},
-        {MIX_MAIN_RIGHT, MIX_MAIN_RIGHT_RAMP, buffers.main_right, mixer.main_right, last.main_right},
-        {MIX_MAIN_SURROUND, MIX_MAIN_SURROUND_RAMP, buffers.main_surround, mixer.main_surround, last.main_surround},
-        {MIX_AUX_A_LEFT, MIX_AUX_A_LEFT_RAMP, buffers.aux_a_left, mixer.aux_a_left, last.aux_a_left},
-        {MIX_AUX_A_RIGHT, MIX_AUX_A_RIGHT_RAMP, buffers.aux_a_right, mixer.aux_a_right, last.aux_a_right},
-        {MIX_AUX_A_SURROUND, MIX_AUX_A_SURROUND_RAMP, buffers.aux_a_surround, mixer.aux_a_surround,
-         last.aux_a_surround},
-        {MIX_AUX_B_LEFT, MIX_AUX_B_LEFT_RAMP, buffers.aux_b_left, mixer.aux_b_left, last.aux_b_left},
-        {MIX_AUX_B_RIGHT, MIX_AUX_B_RIGHT_RAMP, buffers.aux_b_right, mixer.aux_b_right, last.aux_b_right},
-        {MIX_AUX_B_SURROUND, MIX_AUX_B_SURROUND_RAMP, buffers.aux_b_surround, mixer.aux_b_surround,
-         last.aux_b_surround},
-    };
-    for (const Destination& destination : destinations) {
-        if (mix & destination.mix_bit) {
-            mix_into(destination.buffer, samples, COUNT, destination.volume, destination.last_mixed,
-                     (mix & destination.ramp_bit) != 0);
-        }
+    if (mix & MIX_MAIN_LEFT) mix_into(buffers.main_left, samples, COUNT, mixer.main_left, last.main_left, (mix & MIX_MAIN_LEFT_RAMP) != 0);
+    if (mix & MIX_MAIN_RIGHT) mix_into(buffers.main_right, samples, COUNT, mixer.main_right, last.main_right, (mix & MIX_MAIN_RIGHT_RAMP) != 0);
+    if (mix & MIX_MAIN_SURROUND) mix_into(buffers.main_surround, samples, COUNT, mixer.main_surround, last.main_surround, (mix & MIX_MAIN_SURROUND_RAMP) != 0);
+    if (mix & (MIX_AUX_A_LEFT | MIX_AUX_A_RIGHT | MIX_AUX_A_SURROUND)) {
+        if (mix & MIX_AUX_A_LEFT) mix_into(buffers.aux_a_left, samples, COUNT, mixer.aux_a_left, last.aux_a_left, (mix & MIX_AUX_A_LEFT_RAMP) != 0);
+        if (mix & MIX_AUX_A_RIGHT) mix_into(buffers.aux_a_right, samples, COUNT, mixer.aux_a_right, last.aux_a_right, (mix & MIX_AUX_A_RIGHT_RAMP) != 0);
+        if (mix & MIX_AUX_A_SURROUND) mix_into(buffers.aux_a_surround, samples, COUNT, mixer.aux_a_surround, last.aux_a_surround, (mix & MIX_AUX_A_SURROUND_RAMP) != 0);
+    }
+    if (mix & (MIX_AUX_B_LEFT | MIX_AUX_B_RIGHT | MIX_AUX_B_SURROUND)) {
+        if (mix & MIX_AUX_B_LEFT) mix_into(buffers.aux_b_left, samples, COUNT, mixer.aux_b_left, last.aux_b_left, (mix & MIX_AUX_B_LEFT_RAMP) != 0);
+        if (mix & MIX_AUX_B_RIGHT) mix_into(buffers.aux_b_right, samples, COUNT, mixer.aux_b_right, last.aux_b_right, (mix & MIX_AUX_B_RIGHT_RAMP) != 0);
+        if (mix & MIX_AUX_B_SURROUND) mix_into(buffers.aux_b_surround, samples, COUNT, mixer.aux_b_surround, last.aux_b_surround, (mix & MIX_AUX_B_SURROUND_RAMP) != 0);
     }
 }
 

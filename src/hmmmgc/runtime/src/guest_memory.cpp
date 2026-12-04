@@ -51,7 +51,12 @@ uint8_t* g_flat_base = nullptr;
 uint8_t *g_sw_mem1=nullptr,*g_sw_rt=nullptr,*g_sw_lc=nullptr;
 #endif
 }  // namespace
-extern "C" uint8_t* g_hmmmgc_sw_mem1 = nullptr;
+extern "C" {
+alignas(4096) __attribute__((visibility("hidden"))) uint8_t g_hmmmgc_sw_mem1_buf[0x02000040];
+uint8_t* g_hmmmgc_sw_mem1 = g_hmmmgc_sw_mem1_buf;
+}
+static uint32_t g_prof_mem_slow = 0;
+extern "C" uint32_t hmmmgc_take_mem_slow() { const uint32_t v = g_prof_mem_slow; g_prof_mem_slow = 0; return v; }
 namespace {
 uint8_t* g_hardware_register_image = nullptr;
 // How much of the runtime's memory reserve_runtime_memory has given out.
@@ -91,7 +96,7 @@ static void sw_pub(uint32_t base,uint8_t* ptr,uint32_t sz){
 }
 void initialize(){
     auto alloc=[](size_t s){auto* q=static_cast<uint8_t*>(std::aligned_alloc(0x1000,s));std::memset(q,0,s);return q;};
-    g_sw_mem1=alloc(MAIN_MEMORY_SIZE+RUNTIME_MEMORY_SIZE+64u);g_sw_rt=g_sw_mem1+MAIN_MEMORY_SIZE;g_sw_lc=alloc(LOCKED_CACHE_SIZE+64u);
+    g_sw_mem1=g_hmmmgc_sw_mem1_buf;std::memset(g_sw_mem1,0,MAIN_MEMORY_SIZE+RUNTIME_MEMORY_SIZE+64u);g_sw_rt=g_sw_mem1+MAIN_MEMORY_SIZE;g_sw_lc=alloc(LOCKED_CACHE_SIZE+64u);
     g_hardware_register_image=alloc(HARDWARE_REGISTERS_SIZE);g_flat_base=g_sw_mem1;g_hmmmgc_sw_mem1=g_sw_mem1;
     for(uint32_t b:{PHYSICAL_MAIN_MEMORY_BASE,CACHED_MAIN_MEMORY_BASE,UNCACHED_MAIN_MEMORY_BASE}) sw_pub(b,g_sw_mem1,MAIN_MEMORY_SIZE);
     sw_pub(RUNTIME_MEMORY_BASE,g_sw_rt,RUNTIME_MEMORY_SIZE);
@@ -186,6 +191,7 @@ void store_big_endian(uint8_t* host, T value) {
 // so that the log of hardware accesses can name the game function.
 template <typename T>
 T read_slow(uint32_t guest_address, const void* host_caller = nullptr) {
+    ++g_prof_mem_slow;
     if (is_hardware_register(guest_address)) {
         if constexpr (sizeof(T) <= 4) {
             return static_cast<T>(hardware_registers::read(guest_address, sizeof(T), host_caller));
@@ -202,6 +208,7 @@ T read_slow(uint32_t guest_address, const void* host_caller = nullptr) {
 
 template <typename T>
 void write_slow(uint32_t guest_address, T value, const void* host_caller = nullptr) {
+    ++g_prof_mem_slow;
     if (is_hardware_register(guest_address)) {
         if constexpr (sizeof(T) <= 4) {
             hardware_registers::write(guest_address, static_cast<uint32_t>(value), sizeof(T), host_caller);

@@ -66,6 +66,8 @@ void set_array(uint32_t attribute, uint32_t guest_address, uint32_t stride);
 
 uint32_t array_address(uint32_t attribute);
 uint32_t array_stride(uint32_t attribute);
+uint64_t layout_generation();
+bool has_indexed_attributes();
 
 // The size in bytes of one element of an attribute's array in a vertex format: what an
 // index selects.

@@ -13,4 +13,4 @@ target_include_directories(hmmmgc_runtime PRIVATE
   "${HMMMGC_ROOT}/stage6_hmmmgc/build/generated" "${HMMMGC_ROOT}/deps/wiicompiled/runtime/include"
   "${HMMMGC_ROOT}/deps/aurora_patched/include" "${HMMMGC_ROOT}/deps/sdl3_headers/include"
   "${HMMMGC_ROOT}/deps/imgui" "${HMMMGC_ROOT}/deps")
-target_compile_options(hmmmgc_runtime PRIVATE -fno-fast-math -ffp-contract=off -O3 -fomit-frame-pointer -w)
+target_compile_options(hmmmgc_runtime PRIVATE -fno-fast-math -ffp-contract=off -fno-math-errno -fno-trapping-math -O3 -mcpu=cortex-a57 -fomit-frame-pointer -w)

@@ -596,10 +596,14 @@ inline PpcPairVec PpcMulPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #if defined(__x86_64__)
     return _mm_mul_ps(lhs, rhs);
 #elif defined(__aarch64__)
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+    return vmul_f32(lhs, rhs);
+#else
     const PpcPairVec result = vmul_f32(lhs, rhs);
     if (PpcPairNanLaneBitsInline(result) != 0) [[unlikely]]
         return PpcResolveNanLanesInline(result, lhs, rhs);
     return result;
+#endif
 #endif
 }
 
@@ -640,10 +644,14 @@ inline PpcPairVec PpcFmaddPairInline(PpcPairVec multiplicand, PpcPairVec multipl
         PpcAccuratePsMaddLaneNoNiInline<false>(PpcGetPs1Inline(a), PpcGetPs1Inline(c), PpcGetPs1Inline(b))));
 #endif
 #elif defined(__aarch64__)
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+    return vfma_f32(addend, multiplicand, multiplier);
+#else
     const PpcPairVec result = vfma_f32(addend, multiplicand, multiplier);
     if (PpcPairNanLaneBitsInline(result) != 0) [[unlikely]]
         return PpcResolveNanLanes3Inline(result, multiplicand, multiplier, addend);
     return result;
+#endif
 #endif
 }
 
@@ -812,10 +820,14 @@ inline PpcPairVec PpcAddPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #if defined(__x86_64__)
     return _mm_add_ps(lhs, rhs);
 #elif defined(__aarch64__)
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+    return vadd_f32(lhs, rhs);
+#else
     const PpcPairVec result = vadd_f32(lhs, rhs);
     if (PpcPairNanLaneBitsInline(result) != 0) [[unlikely]]
         return PpcResolveNanLanesInline(result, lhs, rhs);
     return result;
+#endif
 #endif
 }
 
@@ -824,10 +836,14 @@ inline PpcPairVec PpcSubPairInline(PpcPairVec lhs, PpcPairVec rhs)
 #if defined(__x86_64__)
     return _mm_sub_ps(lhs, rhs);
 #elif defined(__aarch64__)
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+    return vsub_f32(lhs, rhs);
+#else
     const PpcPairVec result = vsub_f32(lhs, rhs);
     if (PpcPairNanLaneBitsInline(result) != 0) [[unlikely]]
         return PpcResolveNanLanesInline(result, lhs, rhs);
     return result;
+#endif
 #endif
 }
 

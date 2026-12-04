@@ -11,7 +11,7 @@ file(GLOB SHARDS CONFIGURE_DEPENDS "${G}/build_shards/base_common/*.cpp" "${G}/b
 add_library(hmmmgc_game STATIC ${SHARDS} "${W}/src/fpu_helpers.cpp" "${W}/src/ppc_quantized.cpp")
 target_include_directories(hmmmgc_game PRIVATE "${W}/include" "${G}" "${G}/build_shards/base_common" "${R}/runtime/src" "${R}/runtime/mod_api")
 target_compile_definitions(hmmmgc_game PRIVATE HMMMGC_SWITCH=1)
-target_compile_options(hmmmgc_game PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math -ffp-contract=off -O2 -fomit-frame-pointer -fno-tree-slp-vectorize -fno-semantic-interposition -w>)
+target_compile_options(hmmmgc_game PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math -ffp-contract=off -fno-math-errno -fno-trapping-math -O3 -mcpu=cortex-a57 -fomit-frame-pointer -fno-tree-slp-vectorize -fno-semantic-interposition -w>)
 set(MODS jamie_marriage player_speed carry_speed far_camera marry_anyone longer_days gentle_stamina faster_tools cheats)
 set(_o)
 set(_d "")

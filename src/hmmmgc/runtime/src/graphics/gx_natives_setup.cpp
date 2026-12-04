@@ -9,7 +9,17 @@
 #include "graphics/gx_draw.h"
 #include "native_functions.h"
 
+#include <atomic>
+#include <chrono>
 #include <dolphin/gx.h>
+extern "C" std::atomic<uint32_t> g_hmmmgc_xprof_phase;
+static double g_prof_dd_ms = 0.0;
+static uint32_t g_prof_dd_calls = 0;
+extern "C" double hmmmgc_take_drawdone_ms(uint32_t* calls_out) {
+    const double v = g_prof_dd_ms; g_prof_dd_ms = 0.0;
+    if (calls_out) *calls_out = g_prof_dd_calls; g_prof_dd_calls = 0;
+    return v;
+}
 
 namespace {
 
@@ -39,7 +49,12 @@ PPC_NATIVE_OVERRIDE_VOID(801915C0, GXSetMiscNative, (uint32_t token, uint32_t va
 // GXDrawDone(void): waits until the GPU has drawn everything sent so far.
 void GXDrawDoneNative() {
     gx_draw::finish_primitive();
+    const uint32_t prev = g_hmmmgc_xprof_phase.exchange(2u, std::memory_order_relaxed);
+    const auto t0 = std::chrono::steady_clock::now();
     GXDrawDone();
+    g_prof_dd_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++g_prof_dd_calls;
+    g_hmmmgc_xprof_phase.store(prev, std::memory_order_relaxed);
 }
 PPC_NATIVE_OVERRIDE_VOID(80191850, GXDrawDoneNative, (), ());
 

@@ -148,8 +148,8 @@ std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsProCon{{
     {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_Y},
     {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_Z},
-    {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_L},
-    {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_R},
+    {0x10000u | SDL_GAMEPAD_AXIS_LEFT_TRIGGER | (50u << 8), PAD_TRIGGER_L},
+    {0x10000u | SDL_GAMEPAD_AXIS_RIGHT_TRIGGER | (50u << 8), PAD_TRIGGER_R},
     {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
     {SDL_GAMEPAD_BUTTON_DPAD_DOWN, PAD_BUTTON_DOWN},
     {SDL_GAMEPAD_BUTTON_DPAD_LEFT, PAD_BUTTON_LEFT},
@@ -806,11 +806,20 @@ u32 PADRead(PADStatus* status) {
       std::ranges::for_each(controller->m_buttonMapping, [&controller, &i, &status, &leftTriggerSet,
                                                           &rightTriggerSet](const auto& mapping) {
         bool pressed = false;
-        if (mapping.nativeButton == PAD_NATIVE_TRIGGER_LEFT || mapping.nativeButton == PAD_NATIVE_TRIGGER_RIGHT) {
-          // A trigger axis as a digital button (PAD_NATIVE_TRIGGER_*).
+        if (mapping.nativeButton == PAD_NATIVE_BUTTON_INVALID || mapping.nativeButton == 0xFFFFFFFEu) {
+          pressed = false;
+        } else if (mapping.nativeButton == PAD_NATIVE_TRIGGER_LEFT || mapping.nativeButton == PAD_NATIVE_TRIGGER_RIGHT) {
           const auto axis = mapping.nativeButton == PAD_NATIVE_TRIGGER_LEFT ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
                                                                             : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
           pressed = SDL_GetGamepadAxis(controller->m_controller, axis) > 16000;
+        } else if ((mapping.nativeButton & 0xFFFF0000u) == 0x10000u) {
+          // HMMMGC_FIX_ABXY_ZLZR: decode PADEncodeAxisButton (0x10000 | axis | (neg<<7) | (threshold<<8))
+          const auto axis = static_cast<SDL_GamepadAxis>(mapping.nativeButton & 0x7Fu);
+          const bool neg = (mapping.nativeButton & 0x80u) != 0u;
+          const uint32_t pct = (mapping.nativeButton >> 8) & 0xFFu;
+          const int32_t thr = static_cast<int32_t>((pct > 0u ? pct : 50u) * 32767u / 100u);
+          const int32_t val = SDL_GetGamepadAxis(controller->m_controller, axis);
+          pressed = neg ? (val < -thr) : (val > thr);
         } else {
           pressed = SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(mapping.nativeButton));
         }
@@ -818,10 +827,12 @@ u32 PADRead(PADStatus* status) {
           status[i].button |= mapping.padButton;
         }
 
-        if (mapping.padButton == PAD_TRIGGER_L && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID) {
+        if (mapping.padButton == PAD_TRIGGER_L && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID &&
+            mapping.nativeButton != 0xFFFFFFFEu) {
           leftTriggerSet = true;
         }
-        if (mapping.padButton == PAD_TRIGGER_R && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID) {
+        if (mapping.padButton == PAD_TRIGGER_R && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID &&
+            mapping.nativeButton != 0xFFFFFFFEu) {
           rightTriggerSet = true;
         }
       });
@@ -920,8 +931,8 @@ u32 PADRead(PADStatus* status) {
       tl /= 128;
       tr /= 128;
 
-      status[i].triggerLeft = static_cast<int8_t>(tl);
-      status[i].triggerRight = static_cast<int8_t>(tr);
+      status[i].triggerLeft = leftTriggerSet ? 0 : static_cast<u8>(tl);
+      status[i].triggerRight = rightTriggerSet ? 0 : static_cast<u8>(tr);
 
       // If the digital button is activated, set the analog value to max.
       if (status[i].button & PAD_TRIGGER_L) {
@@ -1585,6 +1596,13 @@ int32_t PADGetNativeButtonPressed(const u32 port) {
     if (SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(i)) != 0u) {
       return i;
     }
+  }
+  // HMMMGC_FIX_ABXY_ZLZR: detect ZL / ZR triggers during controller remapping
+  if (SDL_GetGamepadAxis(controller->m_controller, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) {
+    return static_cast<int32_t>(0x10000u | SDL_GAMEPAD_AXIS_LEFT_TRIGGER | (50u << 8));
+  }
+  if (SDL_GetGamepadAxis(controller->m_controller, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) {
+    return static_cast<int32_t>(0x10000u | SDL_GAMEPAD_AXIS_RIGHT_TRIGGER | (50u << 8));
   }
   return -1;
 }

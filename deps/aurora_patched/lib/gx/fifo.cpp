@@ -29,7 +29,7 @@ uint32_t sDlWritePos = 0;
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 constexpr auto kProcessingMode = ProcessingMode::Thread;
-constexpr uint32_t kDrawBatchSize = 16;
+constexpr uint32_t kDrawBatchSize = 32;
 
 bool sFrameActive = false;
 uint32_t sPendingDraws = 0;

@@ -119,8 +119,16 @@ void GXSetFogRangeAdjNative(uint32_t enable, uint32_t center, uint32_t table_add
     gx_draw::finish_primitive();
     GXFogAdjTable table{};
     if (table_address != 0) {
-        for (int i = 0; i < FOG_RANGE_ENTRIES; ++i) {
-            table.r[i] = guest_memory::read16(table_address + static_cast<uint32_t>(i) * 2u);
+        if (const uint8_t* p = guest_memory::host_pointer(table_address, FOG_RANGE_ENTRIES * 2u)) [[likely]] {
+            for (int i = 0; i < FOG_RANGE_ENTRIES; ++i) {
+                uint16_t raw = 0;
+                std::memcpy(&raw, p + i * 2, 2);
+                table.r[i] = __builtin_bswap16(raw);
+            }
+        } else {
+            for (int i = 0; i < FOG_RANGE_ENTRIES; ++i) {
+                table.r[i] = guest_memory::read16(table_address + static_cast<uint32_t>(i) * 2u);
+            }
         }
     }
     GXSetFogRangeAdj(static_cast<GXBool>(enable), static_cast<u16>(center), &table);

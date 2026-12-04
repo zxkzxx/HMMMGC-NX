@@ -439,7 +439,7 @@ void draw_embedded() {
     ImGui::TextWrapped("%s", text(Text::EditorIntroGamepad));
     ImGui::Spacing();
     const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
-    if (ImGui::BeginChild("##sw_ctrl_rows", ImVec2(0, -footer), ImGuiChildFlags_None) &&
+    if (ImGui::BeginChild("##sw_ctrl_rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened) &&
         ImGui::BeginTable("##sw_editor_rows", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("part", ImGuiTableColumnFlags_WidthStretch, 0.45f);
         ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthStretch, 0.55f);
@@ -451,12 +451,12 @@ void draw_embedded() {
             ImGui::TextUnformatted(controls_profile::slot_name(rows[i].slot).c_str());
             ImGui::TableNextColumn();
             const bool waiting = g_waiting_row == static_cast<int>(i);
-            const std::string label = waiting ? text(Text::PressButton) : binding_label(rows[i]);
+            const std::string label = (waiting ? text(Text::PressButton) : binding_label(rows[i])) + "###bind";
             ImGui::PushID(static_cast<int>(i));
             if (waiting) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.45f, 0.12f, 1.0f));
             }
-            if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0)) && settled && !waiting) {
+            if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, theme::px(36))) && settled && !waiting) {
                 start_waiting(static_cast<int>(i));
             }
             if (waiting) {
@@ -467,7 +467,7 @@ void draw_embedded() {
         ImGui::EndTable();
     }
     ImGui::EndChild();
-    if (ImGui::Button(text(Text::RestoreMapping), ImVec2(theme::px(220), 0))) {
+    if (ImGui::Button((std::string(text(Text::RestoreMapping)) + "###restore").c_str(), ImVec2(theme::px(240), theme::px(38)))) {
         stop_waiting();
         restore_defaults();
     }

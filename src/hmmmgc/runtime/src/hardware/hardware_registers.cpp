@@ -18,6 +18,7 @@
 #include "runtime_log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,14 @@
 #include <utility>
 
 extern "C" volatile bool g_hmmmgc_probe_ax;
+static uint32_t g_prof_gp_writes = 0;
+extern "C" uint32_t hmmmgc_take_gp_writes() { const uint32_t v = g_prof_gp_writes; g_prof_gp_writes = 0; return v; }
+static double g_prof_adv_ms = 0.0, g_prof_adv_max_ms = 0.0;
+extern "C" double hmmmgc_take_adv_ms(double* max_out) {
+    const double v = g_prof_adv_ms; g_prof_adv_ms = 0.0;
+    if (max_out) *max_out = g_prof_adv_max_ms; g_prof_adv_max_ms = 0.0;
+    return v;
+}
 
 namespace hardware_registers {
 namespace {
@@ -77,9 +86,15 @@ const Block* find_block(uint32_t address) {
 }
 
 std::set<std::pair<uint32_t, bool>> g_logged_accesses;
+uint8_t g_logged_fast[0x10000]{};
 
 void log_first_access(uint32_t address, bool is_write, uint32_t value, unsigned width, const void* host_caller) {
-    if (!g_logged_accesses.insert({address, is_write}).second) {
+    const uint32_t off = address - 0xCC000000u;
+    if (off < sizeof(g_logged_fast)) [[likely]] {
+        const uint8_t bit = is_write ? 2u : 1u;
+        if ((g_logged_fast[off] & bit) != 0) [[likely]] return;
+        g_logged_fast[off] |= bit;
+    } else if (!g_logged_accesses.insert({address, is_write}).second) {
         return;
     }
     const Block* block = find_block(address);
@@ -179,6 +194,23 @@ uint32_t read(uint32_t address, unsigned width, const void* host_caller) {
 }
 
 void write(uint32_t address, uint32_t value, unsigned width, const void* host_caller) {
+    if ((address & 0xFFFFFF00u) == graphics_status::GATHER_PIPE_BASE) [[likely]] {
+        ++g_prof_gp_writes;
+        uint8_t bytes[4];
+        if (width == 4) {
+            const uint32_t be = __builtin_bswap32(value);
+            std::memcpy(bytes, &be, 4);
+        } else if (width == 2) {
+            const uint16_t be = __builtin_bswap16(static_cast<uint16_t>(value));
+            std::memcpy(bytes, &be, 2);
+        } else if (width == 1) {
+            bytes[0] = static_cast<uint8_t>(value);
+        } else {
+            for (unsigned i = 0; i < width; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * (width - 1 - i)));
+        }
+        write_to_gather_pipe(bytes, width);
+        return;
+    }
     log_first_access(address, true, value, width, host_caller);
     if (g_hmmmgc_probe_ax) { static int nw = 0; if (++nw <= 25) runtime_log::info("probe-hw", "W #%d 0x%08X w=%u <- 0x%X", nw, address, width, value); }
     const Block* block = find_block(address);

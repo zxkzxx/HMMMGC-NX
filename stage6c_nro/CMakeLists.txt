@@ -31,8 +31,8 @@ set_target_properties(SDL3-static PROPERTIES
   INTERFACE_LINK_LIBRARIES "nx;m")
 add_library(SDL3::SDL3-static ALIAS SDL3-static)
 
-add_library(freetype_stub INTERFACE)
-add_library(Freetype::Freetype ALIAS freetype_stub)
+add_library(freetype INTERFACE)
+add_library(Freetype::Freetype ALIAS freetype)
 
 add_library(tracy_stub INTERFACE)
 target_include_directories(tracy_stub INTERFACE "${HMMMGC_ROOT}/deps/tracy_inc")
@@ -81,7 +81,7 @@ foreach(_t aurora_core aurora_gx aurora_pad aurora_card aurora_vi aurora_os auro
   if(TARGET ${_t})
     target_include_directories(${_t} PRIVATE ${HMMMGC_ROOT}/deps/deko ${HMMMGC_ROOT}/deps/deko/aurora ${HMMMGC_ROOT}/deps/deko3d/include)
     target_compile_definitions(${_t} PUBLIC AURORA_GFX_DEKO3D=1)
-    target_compile_options(${_t} PRIVATE -O2 -w)
+    target_compile_options(${_t} PRIVATE -O3 -mcpu=cortex-a57 -w)
   endif()
 endforeach()
 file(GLOB DEKO_AURORA_SRCS "${HMMMGC_ROOT}/deps/deko/aurora/*.cpp")
@@ -99,6 +99,11 @@ file(GLOB_RECURSE DEKO_SHADERS "${HMMMGC_ROOT}/stage4d_gfxtest/build/CMakeFiles/
 
 add_executable(hmmmgc switch_anchor.cpp ${DEKO_SHADERS})
 set_target_properties(hmmmgc PROPERTIES SUFFIX ".elf")
+target_include_directories(hmmmgc PRIVATE "${HMMMGC_ROOT}/deps/wiicompiled/runtime/include")
+target_compile_options(hmmmgc PRIVATE -O3 -mcpu=cortex-a57 -fno-math-errno -fno-trapping-math)
+target_link_options(hmmmgc PRIVATE "LINKER:--wrap=func_801A7014" "LINKER:--wrap=func_801A774C" "LINKER:--wrap=func_801A4EC4" "LINKER:--wrap=func_801A47FC" "LINKER:--wrap=func_801A6EA8" "LINKER:--wrap=func_801A70E8" "LINKER:--wrap=func_801A41BC" "LINKER:--wrap=func_801A4104" "LINKER:--wrap=func_801A1758" "LINKER:--wrap=func_801A76EC" "LINKER:--wrap=func_801A456C")
+target_link_options(hmmmgc PRIVATE "LINKER:--wrap=func_801A3F6C" "LINKER:--wrap=func_801A72BC" "LINKER:--wrap=func_801A7230" "LINKER:--wrap=func_801A7480")
+target_link_options(hmmmgc PRIVATE "LINKER:--wrap=func_801A757C" "LINKER:--wrap=func_801A7654" "LINKER:--wrap=func_801A6C90" "LINKER:--wrap=func_801A4330" "LINKER:--wrap=func_801A776C" "LINKER:--wrap=func_8017580C" "LINKER:--wrap=func_80175860" "LINKER:--wrap=func_801758EC" "LINKER:--wrap=func_80175940" "LINKER:--wrap=func_801A17FC")
 target_link_options(hmmmgc PRIVATE "LINKER:--wrap=pthread_create" "LINKER:--wrap=wgpuBindGroupAddRef" "LINKER:--wrap=wgpuBindGroupRelease" "LINKER:--wrap=wgpuDeviceCreateBindGroup" "LINKER:--wrap=wgpuDeviceCreateSampler" "LINKER:--wrap=wgpuDeviceCreateTexture" "LINKER:--wrap=wgpuSamplerAddRef" "LINKER:--wrap=wgpuSamplerRelease" "LINKER:--wrap=wgpuTextureAddRef" "LINKER:--wrap=wgpuTextureCreateView" "LINKER:--wrap=wgpuTextureRelease" "LINKER:--wrap=wgpuTextureViewAddRef" "LINKER:--wrap=wgpuTextureViewRelease")
 target_link_libraries(hmmmgc PRIVATE
   "-Wl,--whole-archive"
@@ -112,7 +117,7 @@ target_link_libraries(hmmmgc PRIVATE
 nx_generate_nacp(hmmmgc-nx.nacp
   NAME "Harvest Moon: Magical Melody"
   AUTHOR "zxkzxx"
-  VERSION "0.1.0")
+  VERSION "0.2.0")
 nx_create_nro(hmmmgc_nro
   TARGET hmmmgc
   OUTPUT "${CMAKE_BINARY_DIR}/hmmmgc-nx.nro"

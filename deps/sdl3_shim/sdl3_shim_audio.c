@@ -127,8 +127,9 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const SDL_Au
         audoutExit();
         ready = false;
     }
+    /* HMMMGC_PERF_AUDCORE2: pin libnx audout thread to Core 2 (off Core 0 main game thread) */
     if (ready && (R_FAILED(threadCreate(&stream->thread, output_thread, stream, NULL, 0x4000,
-                                        0x2B, -2)) ||
+                                        0x2B, 2)) ||
                   R_FAILED(threadStart(&stream->thread)))) {
         sdl3_shim_set_error("audio thread could not start");
         audoutStopAudioOut();

@@ -167,10 +167,21 @@ PPC_NATIVE_OVERRIDE_VOID(80189398, CARDInitNative, (), ());
 
 // s32 CARDProbeEx(s32 channel, s32* memory_size, s32* sector_size): whether a card is in
 // the slot, with its size in megabits and its sector size in bytes.
+// HMMMGC_PERF_CARDCACHE: avoid synchronous SD filesystem probe every frame on Switch
+struct CardProbeCache { bool valid = false; s32 result = 0; s32 mem_size = 0; s32 sec_size = 0; };
+CardProbeCache g_card_probe_cache[2]{};
 int32_t CARDProbeExNative(int32_t channel, uint32_t memory_size_address, uint32_t sector_size_address) {
+    if (channel >= 0 && channel < 2 && g_card_probe_cache[channel].valid) [[likely]] {
+        write_result(memory_size_address, g_card_probe_cache[channel].mem_size);
+        write_result(sector_size_address, g_card_probe_cache[channel].sec_size);
+        return g_card_probe_cache[channel].result;
+    }
     s32 memory_size = 0;
     s32 sector_size = 0;
     const s32 result = CARDProbeEx(channel, &memory_size, &sector_size);
+    if (channel >= 0 && channel < 2 && result != CARD_RESULT_BUSY) {
+        g_card_probe_cache[channel] = {true, result, memory_size, sector_size};
+    }
     write_result(memory_size_address, memory_size);
     write_result(sector_size_address, sector_size);
     return result;
@@ -183,6 +194,7 @@ PPC_NATIVE_OVERRIDE(8018C380, CARDProbeExNative, int32_t,
 // is memory for the SDK's own copy of the card's tables, which aurora does not need; the
 // callback would be called if the card were taken out, which cannot happen.
 int32_t CARDMountNative(int32_t channel, uint32_t work_area_address, uint32_t detach_callback_address) {
+    if (channel >= 0 && channel < 2) g_card_probe_cache[channel].valid = false;
     return CARDMount(channel, nullptr, nullptr);
 }
 PPC_NATIVE_OVERRIDE(8018CC28, CARDMountNative, int32_t,
@@ -200,7 +212,7 @@ int32_t CARDCheckNative(int32_t channel) { return CARDCheck(channel); }
 PPC_NATIVE_OVERRIDE(8018C260, CARDCheckNative, int32_t, (int32_t channel), (channel));
 
 // s32 CARDFormat(s32 channel): erases the whole card.
-int32_t CARDFormatNative(int32_t channel) { return CARDFormat(channel); }
+int32_t CARDFormatNative(int32_t channel) { if (channel >= 0 && channel < 2) g_card_probe_cache[channel].valid = false; return CARDFormat(channel); }
 PPC_NATIVE_OVERRIDE(8018D554, CARDFormatNative, int32_t, (int32_t channel), (channel));
 
 // s32 CARDFreeBlocks(s32 channel, s32* free_bytes, s32* free_files)

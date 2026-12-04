@@ -1,6 +1,16 @@
+#include <atomic>
 #include <chrono>
+#include <cstring>
+extern "C" std::atomic<uint32_t> g_hmmmgc_xprof_phase;
 static double g_prof_copydisp_ms = 0.0;
 extern "C" double hmmmgc_take_copydisp_ms() { double v = g_prof_copydisp_ms; g_prof_copydisp_ms = 0.0; return v; }
+static double g_prof_copytex_ms = 0.0;
+static uint32_t g_prof_copytex_calls = 0;
+extern "C" double hmmmgc_take_copytex_ms(uint32_t* calls_out) {
+    const double v = g_prof_copytex_ms; g_prof_copytex_ms = 0.0;
+    if (calls_out) *calls_out = g_prof_copytex_calls; g_prof_copytex_calls = 0;
+    return v;
+}
 // The GX functions that copy the picture out of the GPU (to the screen, or to a texture),
 // replaced by aurora's. Copying to the screen (GXCopyDisp) is where a frame ends, so it
 // also hands the frame to aurora_host. Addresses from config/G4AEE9/symbols.txt.
@@ -89,12 +99,24 @@ void GXSetCopyFilterNative(uint32_t antialias, uint32_t pattern_address, uint32_
     gx_draw::finish_primitive();
     u8 pattern[SAMPLE_POINTS][2]{};
     u8 taps[VERTICAL_TAPS]{};
-    for (int point = 0; point < SAMPLE_POINTS && pattern_address != 0; ++point) {
-        pattern[point][0] = guest_memory::read8(pattern_address + static_cast<uint32_t>(point) * 2u);
-        pattern[point][1] = guest_memory::read8(pattern_address + static_cast<uint32_t>(point) * 2u + 1u);
+    if (pattern_address != 0) {
+        if (const uint8_t* p = guest_memory::host_pointer(pattern_address, SAMPLE_POINTS * 2u)) [[likely]] {
+            std::memcpy(pattern, p, SAMPLE_POINTS * 2u);
+        } else {
+            for (int point = 0; point < SAMPLE_POINTS; ++point) {
+                pattern[point][0] = guest_memory::read8(pattern_address + static_cast<uint32_t>(point) * 2u);
+                pattern[point][1] = guest_memory::read8(pattern_address + static_cast<uint32_t>(point) * 2u + 1u);
+            }
+        }
     }
-    for (int tap = 0; tap < VERTICAL_TAPS && taps_address != 0; ++tap) {
-        taps[tap] = guest_memory::read8(taps_address + static_cast<uint32_t>(tap));
+    if (taps_address != 0) {
+        if (const uint8_t* p = guest_memory::host_pointer(taps_address, VERTICAL_TAPS)) [[likely]] {
+            std::memcpy(taps, p, VERTICAL_TAPS);
+        } else {
+            for (int tap = 0; tap < VERTICAL_TAPS; ++tap) {
+                taps[tap] = guest_memory::read8(taps_address + static_cast<uint32_t>(tap));
+            }
+        }
     }
     GXSetCopyFilter(static_cast<GXBool>(antialias), pattern, static_cast<GXBool>(vertical_filter), taps);
 }
@@ -115,7 +137,7 @@ PPC_NATIVE_OVERRIDE_VOID(80192900, GXSetDispCopyGammaNative, (uint32_t gamma), (
 // and shows it when the frame ends, which is now.
 void GXCopyDispNative(uint32_t destination_address, uint32_t clear) {
     gx_draw::finish_primitive();
-    { const auto _cd0 = std::chrono::steady_clock::now(); GXCopyDisp(const_cast<void*>(guest_values::host_data(destination_address, 1)), static_cast<GXBool>(clear)); g_prof_copydisp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _cd0).count(); }
+    { const uint32_t prev = g_hmmmgc_xprof_phase.exchange(3u, std::memory_order_relaxed); const auto _cd0 = std::chrono::steady_clock::now(); GXCopyDisp(const_cast<void*>(guest_values::host_data(destination_address, 1)), static_cast<GXBool>(clear)); g_prof_copydisp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _cd0).count(); g_hmmmgc_xprof_phase.store(prev, std::memory_order_relaxed); }
     aurora_host::present_frame();
 }
 PPC_NATIVE_OVERRIDE_VOID(80192914, GXCopyDispNative, (uint32_t destination_address, uint32_t clear),
@@ -126,7 +148,12 @@ PPC_NATIVE_OVERRIDE_VOID(80192914, GXCopyDispNative, (uint32_t destination_addre
 // address.
 void GXCopyTexNative(uint32_t destination_address, uint32_t clear) {
     gx_draw::finish_primitive();
+    const uint32_t prev = g_hmmmgc_xprof_phase.exchange(4u, std::memory_order_relaxed);
+    const auto _ct0 = std::chrono::steady_clock::now();
     GXCopyTex(const_cast<void*>(guest_values::host_data(destination_address, 1)), static_cast<GXBool>(clear));
+    g_prof_copytex_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _ct0).count();
+    ++g_prof_copytex_calls;
+    g_hmmmgc_xprof_phase.store(prev, std::memory_order_relaxed);
 }
 PPC_NATIVE_OVERRIDE_VOID(80192A7C, GXCopyTexNative, (uint32_t destination_address, uint32_t clear),
                          (destination_address, clear));

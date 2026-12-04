@@ -11,7 +11,12 @@
 #include "native_functions.h"
 #include "runtime_log.h"
 
+#include <chrono>
 #include <dolphin/gx.h>
+static double g_prof_gxs_ms = 0.0;
+static uint32_t g_prof_gxs_cnt = 0;
+extern "C" void hmmmgc_add_gxs_ms(double ms) { g_prof_gxs_ms += ms; ++g_prof_gxs_cnt; }
+extern "C" double hmmmgc_take_gxs_ms(uint32_t* cnt_out) { double v = g_prof_gxs_ms; g_prof_gxs_ms = 0.0; if (cnt_out) *cnt_out = g_prof_gxs_cnt; g_prof_gxs_cnt = 0; return v; }
 
 #include <algorithm>
 #include <array>

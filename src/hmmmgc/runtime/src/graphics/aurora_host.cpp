@@ -1,7 +1,9 @@
+#include <atomic>
 #include <cstdint>
-extern "C" { double hmmmgc_take_sleep_ms(); double hmmmgc_take_ax_ms(); double hmmmgc_take_copydisp_ms(); int switch_anchor_threads_pinned(); }
+extern "C" { extern std::atomic<uint32_t> g_hmmmgc_xprof_phase; void hmmmgc_xprof_dump(uint32_t frame); double hmmmgc_take_sleep_ms(); double hmmmgc_take_ax_ms(); double hmmmgc_take_copydisp_ms(); double hmmmgc_take_drawdone_ms(uint32_t*); double hmmmgc_take_copytex_ms(uint32_t*); uint32_t hmmmgc_take_gp_writes(); double hmmmgc_take_irq_ms(uint32_t*); double hmmmgc_take_gxs_ms(uint32_t*); uint32_t hmmmgc_take_mem_slow(); double hmmmgc_take_adv_ms(double*); double hmmmgc_take_pad_ms(double*); void hmmmgc_take_dl_miss_kind(uint32_t*, uint32_t*); int switch_anchor_threads_pinned(); }
+static double g_prof_post_max_ms = 0.0, g_prof_log_max_ms = 0.0;
 static double g_prof_post_ms = 0.0;
-namespace gx_draw { double take_prof_ms(uint32_t* calls_out); }
+namespace gx_draw { double take_prof_ms(uint32_t* calls_out); void take_prof_breakdown(uint32_t*, uint32_t*, uint32_t*); void reset_published_arrays(); }
 // See aurora_host.h.
 
 #include "graphics/aurora_host.h"
@@ -200,7 +202,7 @@ void initialize() {
     if (g_display_options.resolution_scale > 0.f) {
         apply_resolution_scale(g_display_options.resolution_scale);
     }
-    runtime_log::info("graphics", "HMMMGC_FIX_BLOCKPIPE+WIDESCREEN169: aurora backend %d in %ux%u, internal resolution %s",
+    runtime_log::info("graphics", "HMMMGC_PERF_DLFAST+CARDCACHE+XPROF1: aurora backend %d in %ux%u, internal resolution %s",
                       static_cast<int>(info.backend), info.windowSize.width, info.windowSize.height,
                       g_display_options.resolution_scale > 0.f ? "fixed" : "following the window");
     g_initialized = true;
@@ -211,21 +213,32 @@ void initialize() {
 bool is_initialized() { return g_initialized; }
 
 void present_frame() {
+    using clk = std::chrono::steady_clock;
+    const auto _ui0 = clk::now();
     touch_buttons::draw();
     in_game_menu::draw();
     frame_interpolation::schedule_frame();
+    const double _ui_ms = std::chrono::duration<double, std::milli>(clk::now() - _ui0).count();
     static int fr = 0;
-    if (++fr <= 5 || (fr % 60) == 0) { runtime_log::info("probe-gfx", "end_frame #%d", fr); }
+    if (++fr <= 5) { runtime_log::info("probe-gfx", "end_frame #%d", fr); }
     {
-        using clk = std::chrono::steady_clock;
         static auto s_after_end = clk::now();
-        static double s_game_ms = 0.0, s_end_ms = 0.0;
+        static double s_game_ms = 0.0, s_end_ms = 0.0, s_ui_ms = 0.0;
+        static double s_max_tot = 0.0, s_max_ui = 0.0, s_max_end = 0.0;
         static uint32_t s_f = 0;
+        const uint32_t _ph_end = g_hmmmgc_xprof_phase.exchange(5u, std::memory_order_relaxed);
         const auto t0 = clk::now();
         aurora_end_frame();
+        gx_draw::reset_published_arrays();
         const auto t1 = clk::now();
-        s_game_ms += std::chrono::duration<double, std::milli>(t0 - s_after_end).count();
-        s_end_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        g_hmmmgc_xprof_phase.store(_ph_end, std::memory_order_relaxed);
+        const double f_game = std::chrono::duration<double, std::milli>(t0 - s_after_end).count();
+        const double f_end = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double f_tot = f_game + f_end;
+        s_game_ms += f_game; s_end_ms += f_end; s_ui_ms += _ui_ms;
+        if (f_tot > s_max_tot) s_max_tot = f_tot;
+        if (_ui_ms > s_max_ui) s_max_ui = _ui_ms;
+        if (f_end > s_max_end) s_max_end = f_end;
         s_after_end = t1;
         if (++s_f % 60 == 0) {
             uint32_t gx_calls = 0;
@@ -233,15 +246,39 @@ void present_frame() {
             const double sl_ms = hmmmgc_take_sleep_ms() / 60.0;
             const double ax_ms = hmmmgc_take_ax_ms() / 60.0;
             const double cd_ms = hmmmgc_take_copydisp_ms() / 60.0;
+            uint32_t dd_calls = 0, ct_calls = 0;
+            const double dd_ms = hmmmgc_take_drawdone_ms(&dd_calls) / 60.0;
+            const double ct_ms = hmmmgc_take_copytex_ms(&ct_calls) / 60.0;
+            (void)hmmmgc_take_gp_writes();
             const double po_ms = g_prof_post_ms / 60.0; g_prof_post_ms = 0.0;
+            const double po_max = g_prof_post_max_ms; g_prof_post_max_ms = 0.0;
+            const double log_max = g_prof_log_max_ms; g_prof_log_max_ms = 0.0;
+            double adv_max = 0.0, pad_max = 0.0;
+            const double adv_ms = hmmmgc_take_adv_ms(&adv_max) / 60.0;
+            const double pad_ms = hmmmgc_take_pad_ms(&pad_max) / 60.0;
             const double tot_ms = (s_game_ms + s_end_ms) / 60.0;
             const double en_ms = s_end_ms / 60.0;
-            const double ppc_ms = tot_ms - gx_ms - sl_ms - ax_ms - cd_ms - po_ms - en_ms;
-            runtime_log::info("prof", "frame=%u tot=%.2f | ppc=%.2f draw=%.2f(%u) cpy=%.2f post=%.2f sleep=%.2f ax=%.2f end=%.2f | pin=%d",
-                              s_f, tot_ms, ppc_ms, gx_ms, gx_calls / 60u, cd_ms, po_ms, sl_ms, ax_ms, en_ms, switch_anchor_threads_pinned());
-            s_game_ms = 0.0; s_end_ms = 0.0;
+            const double ui_avg = s_ui_ms / 60.0;
+            uint32_t irq_c = 0, gxs_c = 0;
+            const double irq_ms = hmmmgc_take_irq_ms(&irq_c) / 60.0;
+            const double gxs_ms = hmmmgc_take_gxs_ms(&gxs_c) / 60.0;
+            const uint32_t mem_sl = hmmmgc_take_mem_slow() / 60u;
+            const double ppc_ms = tot_ms - gx_ms - sl_ms - ax_ms - cd_ms - dd_ms - ct_ms - po_ms - en_ms - gxs_ms - ui_avg - adv_ms - pad_ms;
+            uint32_t dl_h = 0, dl_m = 0, pr_c = 0;
+            gx_draw::take_prof_breakdown(&dl_h, &dl_m, &pr_c);
+            const auto _l0 = clk::now();
+            const double act_ms = tot_ms - sl_ms;
+            uint32_t dl_qm = 0, dl_nm = 0;
+            hmmmgc_take_dl_miss_kind(&dl_qm, &dl_nm);
+            runtime_log::info("prof", "f=%u tot=%.2f max=%.1f act=%.2f | irq=%u dl=h%u/m%u(q%u/n%u) slp=%.2f ax=%.2f dd=%.2f(%u) ct=%.2f(%u) cd=%.2f end=%.2f po=%.2f",
+                              s_f, tot_ms, s_max_tot, act_ms, irq_c / 60u, dl_h / 60u, dl_m / 60u, dl_qm / 60u, dl_nm / 60u, sl_ms, ax_ms, dd_ms, dd_calls / 60u, ct_ms, ct_calls / 60u, cd_ms, en_ms, po_ms);
+            if ((s_f % 600u) == 0u) hmmmgc_xprof_dump(s_f);
+            const double _lms = std::chrono::duration<double, std::milli>(clk::now() - _l0).count();
+            if (_lms > g_prof_log_max_ms) g_prof_log_max_ms = _lms;
+            s_game_ms = 0.0; s_end_ms = 0.0; s_ui_ms = 0.0; s_max_tot = 0.0; s_max_ui = 0.0; s_max_end = 0.0;
         }
     }
+    const uint32_t _ph_post = g_hmmmgc_xprof_phase.exchange(6u, std::memory_order_relaxed);
     const auto _post_t0 = std::chrono::steady_clock::now();
     count_frame();
     process_events();
@@ -264,7 +301,9 @@ void present_frame() {
     // next frame starts (and with it ImGui's).
     in_game_menu::before_frame();
     begin_next_frame();
-    g_prof_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _post_t0).count();
+    const double _pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _post_t0).count();
+    g_prof_post_ms += _pms; if (_pms > g_prof_post_max_ms) g_prof_post_max_ms = _pms;
+    g_hmmmgc_xprof_phase.store(_ph_post, std::memory_order_relaxed);
     exit_if_window_closed();
 }
 
@@ -325,7 +364,9 @@ void shutdown() {
     if (g_initialized) {
         g_initialized = false;
         audio_output::shutdown();  // the sound plays through the SDL that aurora started
+        hmmmgc_xprof_dump(999999u);
         aurora_shutdown();
+        std::fflush(stderr);
     }
 }
 

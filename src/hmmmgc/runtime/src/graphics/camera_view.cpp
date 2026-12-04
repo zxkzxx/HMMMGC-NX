@@ -52,6 +52,8 @@ float g_applied_x_scale = 1.f;
 float g_applied_y_scale = 1.f;
 // The last position matrix of slot 0, the one the game's draws use.
 std::array<float, 12> g_position_matrix{};
+bool g_clip_dirty = true;
+double g_cached_w_len_sq = 0.0;
 
 // How close a texture matrix must be to a screen lookup, relative to its size: the game
 // builds them from the same floats, so they match to rounding.
@@ -64,6 +66,8 @@ struct ClipRows {
     std::array<double, 4> y{};
     std::array<double, 4> w{};
 };
+
+ClipRows g_cached_clip{};
 
 ClipRows clip_rows() {
     // The position matrix is 3x4; its missing row 3 is (0, 0, 0, 1).
@@ -181,6 +185,7 @@ void set_viewport(float width, float height) {
 
 void adjust_projection(float matrix[16], int type) {
     std::copy(matrix, matrix + 16, g_game_projection.begin());
+    g_clip_dirty = true;
     g_applied_x_scale = 1.f;
     g_applied_y_scale = 1.f;
     if (type != PERSPECTIVE || !g_viewport_covers_screen) {
@@ -212,6 +217,7 @@ void adjust_projection_numbers(float numbers[7], float viewport_width, float vie
 void set_position_matrix(const float matrix[12], uint32_t slot) {
     if (slot == GX_PNMTX0) {
         std::copy(matrix, matrix + 12, g_position_matrix.begin());
+        g_clip_dirty = true;
     }
 }
 
@@ -221,14 +227,21 @@ void adjust_texture_matrix(float matrix[12], int type) {
     }
     // A screen lookup is S * projection * position matrix, where S maps the clip space to
     // the texture: s = a x + c w, t = d y + e w, q = w. Its row 2 is then the clip w row.
-    const ClipRows clip = clip_rows();
+    if (g_clip_dirty) {
+        g_cached_clip = clip_rows();
+        const auto& cw = g_cached_clip.w;
+        g_cached_w_len_sq = cw[0]*cw[0] + cw[1]*cw[1] + cw[2]*cw[2] + cw[3]*cw[3];
+        g_clip_dirty = false;
+    }
+    const ClipRows& clip = g_cached_clip;
     double w_error = 0;
     for (int i = 0; i < 4; ++i) {
-        w_error += (matrix[8 + i] - clip.w[i]) * (matrix[8 + i] - clip.w[i]);
+        const double d = matrix[8 + i] - clip.w[i];
+        w_error += d * d;
     }
     double x_offset = 0;
     double y_offset = 0;
-    if (std::sqrt(w_error) > SCREEN_LOOKUP_TOLERANCE * length_of(clip.w) ||
+    if (w_error > (SCREEN_LOOKUP_TOLERANCE * SCREEN_LOOKUP_TOLERANCE) * g_cached_w_len_sq ||
         !fit_screen_mapping(matrix, clip.x, clip.w, x_offset) ||
         !fit_screen_mapping(matrix + 4, clip.y, clip.w, y_offset)) {
         return;

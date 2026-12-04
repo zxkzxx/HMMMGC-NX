@@ -1,9 +1,15 @@
+#include <atomic>
+extern "C" std::atomic<uint32_t> g_hmmmgc_xprof_phase;
 #include <chrono>
 static double g_prof_sleep_ms = 0.0;
 extern "C" double hmmmgc_take_sleep_ms() { double v = g_prof_sleep_ms; g_prof_sleep_ms = 0.0; return v; }
+static double g_prof_irq_ms = 0.0;
+static uint32_t g_prof_irq_cnt = 0;
+extern "C" double hmmmgc_take_irq_ms(uint32_t* cnt_out) { double v = g_prof_irq_ms; g_prof_irq_ms = 0.0; if (cnt_out) *cnt_out = g_prof_irq_cnt; g_prof_irq_cnt = 0; return v; }
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <csetjmp>
 #include <cstdio>
 // See guest_os.h. The addresses of the OS's variables are those of this game's copy of
 // the SDK (found by reading SelectThread, __OSSetExceptionHandler and their callers);
@@ -86,6 +92,9 @@ struct ReturnFromInterrupt {
 };
 
 bool g_taking_interrupt = false;
+std::jmp_buf g_irq_jmp_buf{};
+uint32_t g_irq_resumed_context = 0;
+bool g_irq_jmp_active = false;
 uint32_t g_main_thread = 0;  // the game's only thread: the one running at the first SelectThread
 
 // Marks that an interrupt handler is running, until the end of the scope.
@@ -261,21 +270,30 @@ void take_exception(CpuContext* cpu, uint32_t exception) {
     handler_cpu.srr1 = cpu->msr;
     handler_cpu.msr = cpu->msr & ~EXTERNAL_INTERRUPTS_ENABLED;
 
-    InterruptInProgress interrupt;
-    try {
-        CpuContextScope scope(&handler_cpu);
-        if (g_hmmmgc_probe_ax) { static int exn = 0; if (++exn <= 15) runtime_log::info("probe-os", "exc_in #%d ex=%u handler=0x%08X", exn, exception, handler); }
-        struct ExcGuard { ~ExcGuard() { g_probe_where.store("after_exc"); } } exc_guard;
-        g_probe_where.store("in_exc");
+    const uint32_t saved_xprof_ph = ::g_hmmmgc_xprof_phase.exchange(7u, std::memory_order_relaxed);
+    ++g_prof_irq_cnt;
+    CpuContext* const saved_cpu_ctx = g_currentCpuContext;
+    g_taking_interrupt = true;
+    g_irq_resumed_context = 0;
+    g_irq_jmp_active = true;
+    if (setjmp(g_irq_jmp_buf) == 0) {
+        g_currentCpuContext = &handler_cpu;
         InvokeIndirectCpu(handler, &handler_cpu);
+        g_irq_jmp_active = false;
+        g_currentCpuContext = saved_cpu_ctx;
+        g_taking_interrupt = false;
         runtime_log::warning("os", "the handler of exception %u returned without OSLoadContext", exception);
-    } catch (const ReturnFromInterrupt& resumed) {
-        if (resumed.context != context) {
+    } else {
+        g_irq_jmp_active = false;
+        g_currentCpuContext = saved_cpu_ctx;
+        g_taking_interrupt = false;
+        if (g_irq_resumed_context != context) {
             runtime_log::error("os", "exception %u was taken with context 0x%08X but its handler resumed 0x%08X",
-                               exception, context, resumed.context);
+                               exception, context, g_irq_resumed_context);
             fault_handler::report_fatal("an interrupt handler resumed a different context");
         }
     }
+    ::g_hmmmgc_xprof_phase.store(saved_xprof_ph, std::memory_order_relaxed);
 }
 
 // ---- The natives ----
@@ -320,6 +338,10 @@ void OSLoadContextNative(CpuContext* cpu) {
         fault_handler::report_fatal("OSLoadContext outside of an interrupt handler");
     }
     write16(context + CONTEXT_STATE, read16(context + CONTEXT_STATE) & ~CONTEXT_SAVED_BY_EXCEPTION);
+    if (g_irq_jmp_active) {
+        g_irq_resumed_context = context;
+        std::longjmp(g_irq_jmp_buf, 1);
+    }
     throw ReturnFromInterrupt{context};
 }
 PPC_NATIVE_OVERRIDE_VOID(8017108C, OSLoadContextNative, (CpuContext * cpu), (cpu));
@@ -336,14 +358,17 @@ PPC_NATIVE_OVERRIDE_VOID(80188040, DSPBootTaskNative, (CpuContext * cpu), (cpu))
 
 }  // namespace
 
+extern "C" void hmmmgc_xprof_register_cpu(const void* cpu);
 void take_pending_interrupts(CpuContext* cpu) {
-    g_probe_where.store("tpi");
-    if (g_hmmmgc_probe_ax) { static int tn = 0; if (++tn <= 15) runtime_log::info("probe-os", "tpi #%d msr=0x%X in_irq=%d pend=0x%X en=0x%X", tn, cpu->msr, int(g_taking_interrupt), hardware_registers::pending_interrupts(), hardware_registers::enabled_interrupts()); }
-    static uint64_t last_tb = 0; static uint32_t calls = 0; ++calls;
-    const uint64_t tb = cpu_registers::time_base();
-    if (tb - last_tb > 80000000ULL) { last_tb = tb; runtime_log::info("probe-os", "tb=%llu pend=0x%X en=0x%X calls=%u", (unsigned long long)tb, hardware_registers::pending_interrupts(), hardware_registers::enabled_interrupts(), calls); }
+    static bool s_xprof_reg = false;
+    if (!s_xprof_reg && !g_taking_interrupt) [[unlikely]] { s_xprof_reg = true; hmmmgc_xprof_register_cpu(cpu); }
     if ((cpu->msr & EXTERNAL_INTERRUPTS_ENABLED) == 0 || g_taking_interrupt) {
         return;
+    }
+    static uint64_t last_tb = 0; static uint32_t calls = 0;
+    if ((++calls & 1023u) == 0) [[unlikely]] {
+        const uint64_t tb = cpu_registers::time_base();
+        if (tb - last_tb > 80000000ULL) { last_tb = tb; runtime_log::info("probe-os", "tb=%llu pend=0x%X en=0x%X calls=%u", (unsigned long long)tb, hardware_registers::pending_interrupts(), hardware_registers::enabled_interrupts(), calls); }
     }
     hardware_registers::advance_time();
     if (cpu_registers::take_decrementer_exception()) {

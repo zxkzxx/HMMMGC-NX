@@ -22,33 +22,7 @@
 // big-endian, and they join the stores that reach the pipe through a pointer in
 // hardware_registers.h, which decides where the commands go.
 
-namespace {
-void send_to_gather_pipe(const uint8_t* bytes, uint32_t size) { hardware_registers::write_to_gather_pipe(bytes, size); }
-}  // namespace
-
-extern "C" void GX_HLE_FIFO_Write8(uint8_t value) { send_to_gather_pipe(&value, 1); }
-
-extern "C" void GX_HLE_FIFO_Write16(uint16_t value) {
-    const uint8_t bytes[2] = {static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
-    send_to_gather_pipe(bytes, sizeof(bytes));
-}
-
-extern "C" void GX_HLE_FIFO_Write32(uint32_t value) {
-    const uint8_t bytes[4] = {static_cast<uint8_t>(value >> 24), static_cast<uint8_t>(value >> 16),
-                              static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
-    send_to_gather_pipe(bytes, sizeof(bytes));
-}
-
-extern "C" void GX_HLE_FIFO_WriteFloat(float value) {
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    GX_HLE_FIFO_Write32(bits);
-}
-
-// `data` is already in guest (big-endian) byte order.
-extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t size_bytes) {
-    send_to_gather_pipe(data, size_bytes);
-}
+// HMMMGC_PERF_DLFAST: GX_HLE_FIFO_Write* moved to graphics/gx_draw.cpp for zero-copy direct DL/pipe writes.
 
 // ---- Hooks of WiiCompiled's headers that only Mario Kart Wii uses ----
 

@@ -47,7 +47,11 @@ struct CpuContext {
     uint32_t msr;       // Machine State Register
 };
 
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+inline CpuContext* g_currentCpuContext = nullptr;
+#else
 inline thread_local CpuContext* g_currentCpuContext = nullptr;
+#endif
 
 class CpuContextScope {
 public:

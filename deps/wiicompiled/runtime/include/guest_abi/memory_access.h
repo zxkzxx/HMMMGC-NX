@@ -16,6 +16,7 @@ extern "C" {
     void GX_HLE_FIFO_Write8(uint8_t val);
     void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
     extern uint8_t* g_hmmmgc_sw_mem1;
+    extern __attribute__((visibility("hidden"))) uint8_t g_hmmmgc_sw_mem1_buf[0x02000040];
 }
 
 namespace MemoryInline {
@@ -239,10 +240,10 @@ MKW_MEMORY_FORCE_INLINE uint8_t* ResolveRangeHost(uint32_t base, int32_t minOffs
     const uint32_t guestStart = base + static_cast<uint32_t>(minOffset);
     if (length == 0 || length > kPageSize || guestStart > UINT32_MAX - (length - 1)) return nullptr;
 #if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
-    /* HMMMGC_NX_RESOLVE2 */
-    const uint32_t mem1Off = guestStart - 0x80000000u;
-    if (mem1Off < 0x01900000u && length <= (0x01900000u - mem1Off)) [[likely]] {
-        return g_hmmmgc_sw_mem1 + mem1Off;
+    /* HMMMGC_NX_RESOLVE3_BSS32M */
+    const uint32_t mem1Off = guestStart ^ 0x80000000u;
+    if ((mem1Off & 0xFE000000u) == 0u && length <= (0x02000000u - mem1Off)) [[likely]] {
+        return g_hmmmgc_sw_mem1_buf + mem1Off;
     }
     const uintptr_t* biasTable = needsWrite ? g_fullWritablePageBias : g_fullReadablePageBias;
     const uint32_t startPage = guestStart >> kPageShift;
@@ -378,9 +379,9 @@ inline bool TryReadMappedScalar(uint32_t address, T& outValue) {
 template <typename T>
 MKW_MEMORY_FORCE_INLINE bool TryReadGuestScalar(uint32_t address, T& outValue) {
 #if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
-    const uint32_t mem1Off = address - 0x80000000u;
-    if (mem1Off < 0x01900000u) [[likely]] {
-        const uint8_t* ptr = g_hmmmgc_sw_mem1 + mem1Off;
+    const uint32_t mem1Off = address ^ 0x80000000u;
+    if ((mem1Off & 0xFE000000u) == 0u) [[likely]] {
+        const uint8_t* ptr = g_hmmmgc_sw_mem1_buf + mem1Off;
         if constexpr (sizeof(T) == 1) {
             outValue = *ptr;
         } else {
@@ -409,10 +410,10 @@ template <typename T>
 MKW_MEMORY_FORCE_INLINE bool TryWriteGuestScalar(uint32_t address, T value) {
     static_assert(sizeof(T) >= 1 && sizeof(T) <= kMaxFastScalarSize);
 #if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
-    { /* HMMMGC_NX_FAST_WRITE2 */
-    const uint32_t mem1Off = address - 0x80000000u;
-    if (mem1Off < 0x01900000u) [[likely]] {
-        uint8_t* ptr = g_hmmmgc_sw_mem1 + mem1Off;
+    { /* HMMMGC_NX_FAST_WRITE3_BSS32M */
+    const uint32_t mem1Off = address ^ 0x80000000u;
+    if ((mem1Off & 0xFE000000u) == 0u) [[likely]] {
+        uint8_t* ptr = g_hmmmgc_sw_mem1_buf + mem1Off;
         if constexpr (sizeof(T) == 1) {
             *ptr = static_cast<uint8_t>(value);
         } else {
@@ -603,105 +604,93 @@ MKW_MEMORY_FORCE_INLINE void WriteResolvedFloat64(uint8_t* r, uint32_t o, uint32
 // FlatWriteRam* remains direct because the translator emits it only for
 // addresses it has proven are ordinary RAM.
 
+/* HMMMGC_PERF_SLIMFLAT */
 template <typename T>
 MKW_MEMORY_FORCE_INLINE T FlatLoad(uint32_t address) {
-    T value{};
-    /* HMMMGC_NX_MEM2 */ if constexpr (GuestFlat::RequiresCheckedAccess()) {
-        const uint32_t mem1Off = address - 0x80000000u;
-        if (mem1Off < 0x01900000u) [[likely]] {
-            std::memcpy(&value, g_hmmmgc_sw_mem1 + mem1Off, sizeof(T));
-        } else {
-            const uint32_t p=address>>kPageShift;
-            const bool ok=address<=UINT32_MAX-(sizeof(T)-1u)&&((address+sizeof(T)-1u)>>kPageShift)==p;
-            const uintptr_t b=ok?g_fullReadablePageBias[p]:0u;
-            if(b) std::memcpy(&value,reinterpret_cast<const uint8_t*>((b-1u)+address),sizeof(T));
-            else if constexpr(sizeof(T)==1) value=Read8Slow(address);
-            else if constexpr(sizeof(T)==2) value=MaybeByteSwap(Read16Slow(address));
-            else if constexpr(sizeof(T)==4) value=MaybeByteSwap(Read32Slow(address));
-            else value=MaybeByteSwap(Read64Slow(address));
+    if constexpr (GuestFlat::RequiresCheckedAccess()) {
+        const uint32_t mem1Off = address ^ 0x80000000u;
+        if ((mem1Off & 0xFE000000u) == 0u) [[likely]] {
+            T value{};
+            std::memcpy(&value, g_hmmmgc_sw_mem1_buf + mem1Off, sizeof(T));
+            return MaybeByteSwap(value);
         }
-    } else std::memcpy(&value, MKW_FLAT_GUEST_BASE + address, sizeof(T));
-    return MaybeByteSwap(value);
+        if constexpr (sizeof(T) == 1) return Read8Slow(address);
+        else if constexpr (sizeof(T) == 2) return Read16Slow(address);
+        else if constexpr (sizeof(T) == 4) return Read32Slow(address);
+        else return Read64Slow(address);
+    } else {
+        T value{};
+        std::memcpy(&value, MKW_FLAT_GUEST_BASE + address, sizeof(T));
+        return MaybeByteSwap(value);
+    }
 }
 
 template <typename T>
 MKW_MEMORY_FORCE_INLINE void FlatStore(uint32_t address, T value) {
-    const T swapped = MaybeByteSwap(value);
     if constexpr (GuestFlat::RequiresCheckedAccess()) {
-        const uint32_t mem1Off = address - 0x80000000u;
-        if (mem1Off < 0x01900000u) [[likely]] {
-            std::memcpy(g_hmmmgc_sw_mem1 + mem1Off, &swapped, sizeof(T));
-        } else {
-            const uint32_t p=address>>kPageShift;
-            const bool ok=address<=UINT32_MAX-(sizeof(T)-1u)&&((address+sizeof(T)-1u)>>kPageShift)==p;
-            const uintptr_t b=ok?g_fullWritablePageBias[p]:0u;
-            if(b) std::memcpy(reinterpret_cast<uint8_t*>((b-1u)+address),&swapped,sizeof(T));
-            else if constexpr(sizeof(T)==1) Write8Slow(address,static_cast<uint8_t>(swapped));
-            else if constexpr(sizeof(T)==2) Write16Slow(address,MaybeByteSwap(swapped));
-            else if constexpr(sizeof(T)==4) Write32Slow(address,MaybeByteSwap(swapped));
-            else Write64Slow(address,MaybeByteSwap(swapped));
+        const uint32_t mem1Off = address ^ 0x80000000u;
+        if ((mem1Off & 0xFE000000u) == 0u) [[likely]] {
+            const T swapped = MaybeByteSwap(value);
+            std::memcpy(g_hmmmgc_sw_mem1_buf + mem1Off, &swapped, sizeof(T));
+            return;
         }
-    } else std::memcpy(MKW_FLAT_GUEST_BASE + address, &swapped, sizeof(T));
+        if constexpr (sizeof(T) == 1) Write8Slow(address, static_cast<uint8_t>(value));
+        else if constexpr (sizeof(T) == 2) Write16Slow(address, static_cast<uint16_t>(value));
+        else if constexpr (sizeof(T) == 4) Write32Slow(address, static_cast<uint32_t>(value));
+        else Write64Slow(address, static_cast<uint64_t>(value));
+    } else {
+        const T swapped = MaybeByteSwap(value);
+        std::memcpy(MKW_FLAT_GUEST_BASE + address, &swapped, sizeof(T));
+    }
 }
 
-MKW_MEMORY_FORCE_INLINE uint8_t FlatRead8(uint32_t address) {
-    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read8(address);
-    return FlatLoad<uint8_t>(address);
-}
-MKW_MEMORY_FORCE_INLINE uint16_t FlatRead16(uint32_t address) {
-    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read16(address);
-    return FlatLoad<uint16_t>(address);
-}
-MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32(uint32_t address) {
-    if (GuestFlat::RequiresCheckedAccess()) return Memory::Read32(address);
-    return FlatLoad<uint32_t>(address);
-}
+MKW_MEMORY_FORCE_INLINE uint8_t FlatRead8(uint32_t address) { return FlatLoad<uint8_t>(address); }
+MKW_MEMORY_FORCE_INLINE uint16_t FlatRead16(uint32_t address) { return FlatLoad<uint16_t>(address); }
+MKW_MEMORY_FORCE_INLINE uint32_t FlatRead32(uint32_t address) { return FlatLoad<uint32_t>(address); }
 
 MKW_MEMORY_FORCE_INLINE float FlatReadFloat32(uint32_t address) {
-    const uint32_t bits = FlatRead32(address);
+    const uint32_t bits = FlatLoad<uint32_t>(address);
     float value = 0.0f;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
 }
 
 MKW_MEMORY_FORCE_INLINE double FlatReadFloat64(uint32_t address) {
-    const uint64_t bits = GuestFlat::RequiresCheckedAccess()
-        ? Memory::Read64(address) : FlatLoad<uint64_t>(address);
+    const uint64_t bits = FlatLoad<uint64_t>(address);
     double value = 0.0;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWrite8(uint32_t address, uint8_t value) {
-    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write8(address, value); return; }
+    if constexpr (GuestFlat::RequiresCheckedAccess()) { FlatStore<uint8_t>(address, value); return; }
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write8Slow(address, value); return; }
     FlatStore<uint8_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWrite16(uint32_t address, uint16_t value) {
-    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write16(address, value); return; }
+    if constexpr (GuestFlat::RequiresCheckedAccess()) { FlatStore<uint16_t>(address, value); return; }
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write16Slow(address, value); return; }
     FlatStore<uint16_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWrite32(uint32_t address, uint32_t value) {
-    if (GuestFlat::RequiresCheckedAccess()) { Memory::Write32(address, value); return; }
+    if constexpr (GuestFlat::RequiresCheckedAccess()) { FlatStore<uint32_t>(address, value); return; }
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { Write32Slow(address, value); return; }
     FlatStore<uint32_t>(address, value);
 }
 
-
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat32(uint32_t address, double value) {
-    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat32(address, value); return; }
     const uint32_t bits = ConvertPpcDoubleToSingleBits(value);
+    if constexpr (GuestFlat::RequiresCheckedAccess()) { FlatStore<uint32_t>(address, bits); return; }
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat32Slow(address, value); return; }
     FlatStore<uint32_t>(address, bits);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
-    if (GuestFlat::RequiresCheckedAccess()) { Memory::WriteFloat64(address, value); return; }
     uint64_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
+    if constexpr (GuestFlat::RequiresCheckedAccess()) { FlatStore<uint64_t>(address, bits); return; }
     if (FlatWriteNeedsPolicy(address)) [[unlikely]] { WriteFloat64Slow(address, value); return; }
     FlatStore<uint64_t>(address, bits);
 }
@@ -711,27 +700,37 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteFloat64(uint32_t address, double value) {
 // 0xCC000000..0xCDFFFFFF PAGE_NOACCESS, so a stray MMIO store faults into the same handler and diagnostic as the checked path, just reported
 // instead of dispatched inline. Never use these for an address the translator hasn't proven.
 
+/* HMMMGC_PERF_RAMSTORE_NOCHECK */
+template <typename T>
+MKW_MEMORY_FORCE_INLINE void FlatStoreRamDirect(uint32_t address, T value) {
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+    const T swapped = MaybeByteSwap(value);
+    std::memcpy(g_hmmmgc_sw_mem1_buf + (address & 0x01FFFFFFu), &swapped, sizeof(T));
+#else
+    FlatStore<T>(address, value);
+#endif
+}
+
 MKW_MEMORY_FORCE_INLINE void FlatWriteRam8(uint32_t address, uint8_t value) {
-    FlatStore<uint8_t>(address, value);
+    FlatStoreRamDirect<uint8_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRam16(uint32_t address, uint16_t value) {
-    FlatStore<uint16_t>(address, value);
+    FlatStoreRamDirect<uint16_t>(address, value);
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRam32(uint32_t address, uint32_t value) {
-    FlatStore<uint32_t>(address, value);
+    FlatStoreRamDirect<uint32_t>(address, value);
 }
 
-
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat32(uint32_t address, double value) {
-    FlatStore<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
+    FlatStoreRamDirect<uint32_t>(address, ConvertPpcDoubleToSingleBits(value));
 }
 
 MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value) {
     uint64_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
-    FlatStore<uint64_t>(address, bits);
+    FlatStoreRamDirect<uint64_t>(address, bits);
 }
 
 } // namespace MemoryInline

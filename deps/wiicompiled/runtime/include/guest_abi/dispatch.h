@@ -25,6 +25,10 @@ uint32_t FilterScnRendererPathMaskOption(uint32_t pathMask) noexcept;
 // (used for the path mask filtering in ScnRenderer::createPath: depth of
 // field is always removed, bloom when the user disabled it)
 inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
+#if defined(HMMMGC_SWITCH) || defined(__SWITCH__)
+    (void)target; (void)ctx;
+    return;
+#endif
     if (::GuestRegion::Is<0x8023BD38u>(target)) {
         // ScnRenderer::createPath receives the post-processing path mask in r4.
         ctx->gpr[4] = FilterScnRendererPathMaskOption(ctx->gpr[4]);
@@ -311,7 +315,12 @@ struct IndirectResolvedDispatchMemoEntry {
     uint32_t address;
     const TranslatedFunctionInfo* info;
 };
-inline thread_local IndirectResolvedDispatchMemoEntry
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+#define MKW_DISPATCH_TLS
+#else
+#define MKW_DISPATCH_TLS thread_local
+#endif
+inline MKW_DISPATCH_TLS IndirectResolvedDispatchMemoEntry
     g_indirectResolvedDispatchMemo[kIndirectDispatchCacheEntries]{};
 
 struct IndirectRawDispatchMemoEntry {
@@ -319,7 +328,7 @@ struct IndirectRawDispatchMemoEntry {
     uint32_t address;
     const RawDispatchRecord* record;
 };
-inline thread_local IndirectRawDispatchMemoEntry
+inline MKW_DISPATCH_TLS IndirectRawDispatchMemoEntry
     g_indirectRawDispatchMemo[kIndirectDispatchCacheEntries]{};
 
 class TranslatedFunctionRegistry {
@@ -330,7 +339,7 @@ public:
         return lookupPublished_.load(std::memory_order_acquire);
     }
     static inline const TranslatedFunctionInfo* FindByAddressPtr(uint32_t address) {
-        if (!lookupPublished_.load(std::memory_order_acquire)) {
+        if (!lookupPublished_.load(std::memory_order_relaxed)) [[unlikely]] {
             return FindByAddressPtrSlow(address);
         }
 

@@ -25,6 +25,8 @@ constexpr char GAME_ID[] = "G4AEE9";
 struct NamedFunction {
     const char* mod_id;
     ModernGekkoModFunction function;
+    bool switched_off = false;
+    int8_t kept_index = -1;
 };
 
 struct HooksAtAddress {
@@ -36,6 +38,17 @@ struct HooksAtAddress {
 };
 
 std::unordered_map<uint32_t, HooksAtAddress> g_hooks;
+struct HookFastSlot { uint32_t addr = 0; HooksAtAddress* hooks = nullptr; };
+HookFastSlot g_hook_fast[128]{};
+inline HooksAtAddress* find_hooks_fast(uint32_t address) {
+    if (g_hooks.empty()) return nullptr;
+    HookFastSlot& slot = g_hook_fast[(address >> 2) & 127u];
+    if (slot.addr == address) [[likely]] return slot.hooks;
+    const auto it = g_hooks.find(address);
+    HooksAtAddress* ptr = (it == g_hooks.end()) ? nullptr : &it->second;
+    slot = {address, ptr};
+    return ptr;
+}
 
 // The mods that can be turned on and off while the game runs (native_mods.h): their hooks are
 // always in place, and are skipped while the mod is off.
@@ -117,19 +130,26 @@ KeptForSaves* kept_for_saves(const char* mod_id) {
 }
 
 // Whether a hook of the mod runs now.
-bool hook_runs(const char* mod_id) {
-    if (!g_switched_off.empty() && is_switched_off(mod_id)) {
-        return false;
+int8_t kept_index_of(const char* mod_id) {
+    for (size_t i = 0; i < std::size(g_kept_for_saves); ++i) {
+        if (std::strcmp(g_kept_for_saves[i].mod_id, mod_id) == 0) return static_cast<int8_t>(i);
     }
-    KeptForSaves* kept = kept_for_saves(mod_id);
-    if (kept != nullptr && kept->kept) {
-        const uint32_t save_data = guest_memory::read32(SAVE_DATA_POINTER);
-        const bool needed = guest_memory::is_cached_main_memory(save_data) && kept->save_needs_it(save_data);
-        if (needed != kept->was_needed) {
-            kept->was_needed = needed;
-            runtime_log::info("mods", "%s", needed ? kept->needed : kept->not_needed);
+    return -1;
+}
+
+inline bool hook_runs_fast(const NamedFunction& nf) {
+    if (nf.switched_off) return false;
+    if (nf.kept_index >= 0) {
+        KeptForSaves& kept = g_kept_for_saves[nf.kept_index];
+        if (kept.kept) {
+            const uint32_t save_data = guest_memory::read32(SAVE_DATA_POINTER);
+            const bool needed = guest_memory::is_cached_main_memory(save_data) && kept.save_needs_it(save_data);
+            if (needed != kept.was_needed) [[unlikely]] {
+                kept.was_needed = needed;
+                runtime_log::info("mods", "%s", needed ? kept.needed : kept.not_needed);
+            }
+            return needed;
         }
-        return needed;
     }
     return true;
 }
@@ -214,13 +234,20 @@ void run(const std::vector<NamedFunction>& functions, uint32_t address, CpuConte
     if (functions.empty()) {
         return;
     }
-    CPUState state = state_from(cpu, address);
+    bool initialized = false;
+    CPUState state{};
     for (const NamedFunction& hook : functions) {
-        if (hook_runs(hook.mod_id)) {
+        if (hook_runs_fast(hook)) {
+            if (!initialized) {
+                state = state_from(cpu, address);
+                initialized = true;
+            }
             hook.function(&state);
         }
     }
-    copy_back(state, cpu);
+    if (initialized) {
+        copy_back(state, cpu);
+    }
 }
 
 // ---- Loading ----
@@ -234,14 +261,14 @@ void add_patch(const char* mod_id, const ModernGekkoModPatch& patch) {
                              patch.address, hooks.patch.mod_id);
         return;
     }
-    hooks.patch = {mod_id, patch.function};
+    hooks.patch = {mod_id, patch.function, is_switched_off(mod_id), kept_index_of(mod_id)};
     hooks.patch_is_forced = forced;
 }
 
 void add_hook(const char* mod_id, const ModernGekkoModHook& hook) {
     HooksAtAddress& hooks = g_hooks[hook.address];
     auto& list = hook.kind == MODERNGEKKO_MOD_HOOK_RETURN ? hooks.on_return : hooks.on_entry;
-    list.push_back({mod_id, hook.function});
+    list.push_back({mod_id, hook.function, is_switched_off(mod_id), kept_index_of(mod_id)});
 }
 
 int no_event(void*, const char*, const char*, CPUState*) { return 0; }
@@ -277,6 +304,11 @@ void set_running(const std::string& id, bool on) {
     std::erase(g_switched_off, id);
     if (!on) {
         g_switched_off.push_back(id);
+    }
+    for (auto& [addr, h] : g_hooks) {
+        for (auto& nf : h.on_entry) if (id == nf.mod_id) nf.switched_off = !on;
+        for (auto& nf : h.on_return) if (id == nf.mod_id) nf.switched_off = !on;
+        if (h.patch.mod_id && id == h.patch.mod_id) h.patch.switched_off = !on;
     }
     runtime_log::info("mods", "%s is turned %s while the game runs", id.c_str(), on ? "on" : "off");
 }
@@ -354,32 +386,27 @@ void load(const std::vector<std::string>* enabled) {
 using native_mods::g_hooks;
 
 bool hmmm_mod_hook_entry(uint32_t address, CpuContext* cpu) {
-    const auto found = g_hooks.find(address);
-    if (found == g_hooks.end()) {
-        return false;
-    }
-    native_mods::log_first_visit(found->second, address);
-    native_mods::run(found->second.on_entry, address, *cpu);
-    if (found->second.patch.function == nullptr) {
-        return false;
-    }
+    auto* hooks = native_mods::find_hooks_fast(address);
+    if (hooks == nullptr) return false;
+    native_mods::log_first_visit(*hooks, address);
+    native_mods::run(hooks->on_entry, address, *cpu);
+    if (hooks->patch.function == nullptr) return false;
     CPUState state = native_mods::state_from(*cpu, address);
-    found->second.patch.function(&state);
+    hooks->patch.function(&state);
     native_mods::copy_back(state, *cpu);
-    // A patch returns to the caller by setting pc to lr (moderngekko_mod_return_u32).
     return state.pc == state.lr;
 }
 
 void hmmm_mod_hook_return(uint32_t address, CpuContext* cpu) {
-    if (const auto found = g_hooks.find(address); found != g_hooks.end()) {
-        native_mods::log_first_visit(found->second, address);
-        native_mods::run(found->second.on_return, address, *cpu);
+    if (auto* hooks = native_mods::find_hooks_fast(address); hooks != nullptr) {
+        native_mods::log_first_visit(*hooks, address);
+        native_mods::run(hooks->on_return, address, *cpu);
     }
 }
 
 void hmmm_mod_hook_at(uint32_t address, CpuContext* cpu) {
-    if (const auto found = g_hooks.find(address); found != g_hooks.end()) {
-        native_mods::log_first_visit(found->second, address);
-        native_mods::run(found->second.on_entry, address, *cpu);
+    if (auto* hooks = native_mods::find_hooks_fast(address); hooks != nullptr) {
+        native_mods::log_first_visit(*hooks, address);
+        native_mods::run(hooks->on_entry, address, *cpu);
     }
 }

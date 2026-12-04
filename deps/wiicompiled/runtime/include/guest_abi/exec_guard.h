@@ -9,6 +9,16 @@ namespace RecompMod {
 // Defined here as `inline thread_local` with a constant initializer, not `extern thread_local`
 // in the .cpp: every indirect dispatch scopes this, so an out-of-line ctor/dtor would cost two
 // un-inlinable calls plus a register spill each for three instructions of work.
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+inline uint32_t g_currentTranslatedExecutionAddress = 0;
+
+class ScopedTranslatedExecutionAddress {
+public:
+    explicit ScopedTranslatedExecutionAddress(uint32_t) noexcept {}
+    ScopedTranslatedExecutionAddress(const ScopedTranslatedExecutionAddress&) = delete;
+    ScopedTranslatedExecutionAddress& operator=(const ScopedTranslatedExecutionAddress&) = delete;
+};
+#else
 inline thread_local uint32_t g_currentTranslatedExecutionAddress = 0;
 
 class ScopedTranslatedExecutionAddress {
@@ -32,6 +42,7 @@ public:
 private:
     uint32_t previous_ = 0;
 };
+#endif
 
 inline constexpr uint32_t kExecutableWriteGuardPageShift = 12;
 inline constexpr uint32_t kExecutableWriteGuardPageCount = 1u << (32 - kExecutableWriteGuardPageShift);

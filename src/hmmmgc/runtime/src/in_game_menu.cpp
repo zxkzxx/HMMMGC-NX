@@ -55,11 +55,27 @@ bool g_select_held = false;         // the controller's Select button, as last s
 bool g_b_held = false;              // its button that is the game's B, as last seen
 bool g_b_pressed = false;           // pressed since the last frame
 #if defined(__SWITCH__)
+extern "C" bool hmmmgc_switch_read_touch(float* out_x, float* out_y);
 int g_switch_tab = 0;
 bool g_l_held = false, g_r_held = false;
 bool g_l_pressed = false, g_r_pressed = false;
+bool g_start_held = false, g_start_pressed = false;
 bool g_focus_tab_body = false;
 bool g_gamepad_fed = false;
+int g_stick_dir = 0;  // 0=none, 1=up, 2=down, 3=left, 4=right
+float g_rstick_scroll_vy = 0.f;
+bool g_touch_fed = false;
+bool g_touch_down = false;
+bool g_touch_dragging = false;
+bool g_touch_in_body = false;
+bool g_touch_clear_pos = false;
+float g_touch_start_y = 0.f;
+float g_touch_prev_y = 0.f;
+float g_touch_last_x = 0.f;
+float g_touch_last_y = 0.f;
+float g_touch_scroll_dy = 0.f;
+ImVec2 g_body_min(0.f, 0.f);
+ImVec2 g_body_max(0.f, 0.f);
 #endif
 bool g_ready = false;               // the language and ImGui's settings are set
 // The lettering was made before this frame started: ImGui builds it as a frame starts, so a menu
@@ -144,8 +160,16 @@ void open() {
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, &gamepad, gamepad != nullptr ? 1 : 0);
 #if defined(__SWITCH__)
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    io.KeyRepeatDelay = 0.28f;
+    io.KeyRepeatRate = 0.08f;
     g_focus_tab_body = true;
-    runtime_log::info("menu", "HMMMGC_SWITCH_MENU: Switch-native options menu opened");
+    g_l_pressed = false;
+    g_r_pressed = false;
+    g_b_pressed = false;
+    g_start_pressed = false;
+    g_stick_dir = 0;
+    g_touch_scroll_dy = 0.f;
+    runtime_log::info("menu", "HMMMGC_SWITCH_MENU_V2: Switch-native options menu opened");
 #else
     runtime_log::info("menu", "the options menu is open");
 #endif
@@ -508,18 +532,25 @@ void draw_quit_question() {
     const std::string title = std::string(text(Text::QuitGame)) + "###quit";
     if (ImGui::BeginPopupModal(title.c_str(), &g_asking_to_quit,
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::Spacing();
         ImGui::TextUnformatted(text(Text::QuitQuestion));
         ImGui::Spacing();
+        ImGui::Spacing();
+        const ImVec2 btn_sz(theme::px(165), theme::px(44));
         ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(text(Text::QuitNo), ImVec2(theme::px(120), 0))) {
+        if (ImGui::Button((std::string(text(Text::QuitNo)) + "###qno").c_str(), btn_sz)) {
             g_asking_to_quit = false;
         }
-        ImGui::SameLine();
-        if (ImGui::Button(text(Text::QuitYes), ImVec2(theme::px(120), 0))) {
+        ImGui::SameLine(0.f, theme::px(14));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.16f, 0.16f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.82f, 0.22f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.55f, 0.12f, 0.12f, 1.0f));
+        if (ImGui::Button((std::string(text(Text::QuitYes)) + "###qyes").c_str(), btn_sz)) {
             runtime_log::info("menu", "the player quits the game");
             g_quit = true;
             close();
         }
+        ImGui::PopStyleColor(3);
         ImGui::EndPopup();
     }
 }
@@ -527,8 +558,8 @@ void draw_quit_question() {
 #if defined(__SWITCH__)
 int switch_nav_lr() {
     int d = 0;
-    if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, true)) --d;
-    if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, true)) ++d;
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true)) --d;
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true)) ++d;
     return d;
 }
 
@@ -545,10 +576,17 @@ bool switch_toggle_row(const char* id, const char* label, const char* hint, bool
     ImGui::TableNextColumn();
     if (focus_first) ImGui::SetKeyboardFocusHere();
     ImGui::PushID(id);
-    const std::string btn = *val ? std::string("[ ") + text(Text::ModOn) + " ]" : std::string("[ ") + text(Text::ModOff) + " ]";
-    if (*val) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.24f, 1.0f));
-    bool changed = ImGui::Button(btn.c_str(), ImVec2(-FLT_MIN, 0));
-    if (*val) ImGui::PopStyleColor();
+    const std::string btn = (*val ? std::string("[ ") + text(Text::ModOn) + " ]"
+                                  : std::string("[ ") + text(Text::ModOff) + " ]") + "###tog";
+    if (*val) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.26f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.66f, 0.34f, 1.0f));
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.22f, 0.28f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.31f, 0.38f, 1.0f));
+    }
+    bool changed = ImGui::Button(btn.c_str(), ImVec2(-FLT_MIN, theme::px(38)));
+    ImGui::PopStyleColor(2);
     if (ImGui::IsItemFocused()) {
         const int lr = switch_nav_lr();
         if ((lr < 0 && *val) || (lr > 0 && !*val)) changed = true;
@@ -571,13 +609,33 @@ bool switch_stepper_row(const char* id, const char* label, const char* hint, con
         ImGui::PopTextWrapPos();
     }
     ImGui::TableNextColumn();
-    if (focus_first && enabled) ImGui::SetKeyboardFocusHere();
     ImGui::PushID(id);
-    const std::string btn = "<   " + val_text + "   >";
-    const bool clicked = ImGui::Button(btn.c_str(), ImVec2(-FLT_MIN, 0));
+    const float h = theme::px(38);
+    const float arrow_w = theme::px(46);
+    const float sp = ImGui::GetStyle().ItemInnerSpacing.x;
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float mid_w = std::max(theme::px(80), avail - arrow_w * 2.f - sp * 2.f);
     int d = 0;
-    if (enabled && ImGui::IsItemFocused()) d = switch_nav_lr();
+
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    if (ImGui::Button("<###dec", ImVec2(arrow_w, h)) && enabled) d = -1;
+    ImGui::PopItemFlag();
+
+    ImGui::SameLine(0.f, sp);
+    if (focus_first && enabled) ImGui::SetKeyboardFocusHere();
+    const std::string mid_label = val_text + "###val";
+    const bool clicked = ImGui::Button(mid_label.c_str(), ImVec2(mid_w, h));
+    if (enabled && ImGui::IsItemFocused()) {
+        const int lr = switch_nav_lr();
+        if (lr != 0) d = lr;
+    }
     if (enabled && clicked && d == 0) d = 1;
+
+    ImGui::SameLine(0.f, sp);
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    if (ImGui::Button(">###inc", ImVec2(arrow_w, h)) && enabled) d = 1;
+    ImGui::PopItemFlag();
+
     ImGui::PopID();
     ImGui::EndDisabled();
     *delta_out = d;
@@ -588,7 +646,13 @@ void draw_switch_menu(ImVec2 window) {
     const PlainLook look;
     g_bar_height = 0.f;
 
-    // L / R switch between tabs cleanly (not while remapping a button or confirming quit)
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.FramePadding = ImVec2(theme::px(11), theme::px(7));
+    style.ItemSpacing = ImVec2(theme::px(10), theme::px(9));
+    style.ScrollbarSize = theme::px(18);
+    style.TouchExtraPadding = ImVec2(theme::px(4), theme::px(4));
+
+    // L / R switch between tabs, + opens Quit confirmation (never while remapping or in modal)
     if (!g_asking_to_quit && !controls_editor::busy()) {
         if (std::exchange(g_l_pressed, false)) {
             g_switch_tab = (g_switch_tab + 3) % 4;
@@ -600,56 +664,97 @@ void draw_switch_menu(ImVec2 window) {
             controls_editor::stop();
             g_focus_tab_body = true;
         }
+        if (std::exchange(g_start_pressed, false)) {
+            g_asking_to_quit = true;
+        }
     } else {
         g_l_pressed = false;
         g_r_pressed = false;
+        g_start_pressed = false;
     }
 
     // Dim backdrop over the game
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), window, IM_COL32(8, 12, 20, 150));
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), window, IM_COL32(8, 12, 20, 155));
 
-    const ImVec2 win_size(std::min(window.x - theme::px(80), theme::px(900)),
-                          std::min(window.y - theme::px(70), theme::px(600)));
+    const ImVec2 win_size(std::min(window.x - theme::px(60), theme::px(960)),
+                          std::min(window.y - theme::px(50), theme::px(640)));
     ImGui::SetNextWindowPos(ImVec2(window.x * 0.5f, window.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(win_size, ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, theme::px(10));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.12f, 0.96f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.92f, 0.62f, 0.24f, 0.90f));
-    ImGui::PushStyleColor(ImGuiCol_NavHighlight, ImVec4(0.98f, 0.72f, 0.24f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_NavHighlight, ImVec4(1.00f, 0.78f, 0.22f, 1.0f));
 
     if (ImGui::Begin("Harvest Moon: Magical Melody###switch_options", nullptr,
                      ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoSavedSettings)) {
-        // Tab header strip (non-navigable with Up/Down; switched cleanly via L / R)
+        // Tab header strip with [L] and [R] touchable shoulder pills
         const char* tab_names[4] = {text(Text::Options), text(Text::Mods), text(Text::Cheats), text(Text::Controls)};
-        const float tab_w = (ImGui::GetContentRegionAvail().x - theme::px(27)) / 4.f;
+        const float sp = style.ItemSpacing.x;
+        const float lr_w = theme::px(48);
+        const float tab_h = theme::px(42);
+        const float tab_w = std::max(theme::px(90), (ImGui::GetContentRegionAvail().x - lr_w * 2.f - sp * 5.f) / 4.f);
+
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.16f, 0.22f, 1.0f));
+        if (ImGui::Button("L###sw_prev_tab", ImVec2(lr_w, tab_h)) && !controls_editor::busy()) {
+            g_switch_tab = (g_switch_tab + 3) % 4;
+            controls_editor::stop();
+            g_focus_tab_body = true;
+        }
+        ImGui::PopStyleColor();
         for (int t = 0; t < 4; ++t) {
-            if (t > 0) ImGui::SameLine();
+            ImGui::SameLine();
             const bool active = (t == g_switch_tab);
-            ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.88f, 0.50f, 0.14f, 1.0f)
-                                                          : ImVec4(0.16f, 0.18f, 0.23f, 1.0f));
-            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-            if (ImGui::Button(tab_names[t], ImVec2(tab_w, theme::px(34)))) {
+            ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.90f, 0.50f, 0.14f, 1.0f)
+                                                          : ImVec4(0.16f, 0.18f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? ImVec4(0.95f, 0.58f, 0.20f, 1.0f)
+                                                                 : ImVec4(0.24f, 0.27f, 0.35f, 1.0f));
+            const std::string tlabel = std::string(tab_names[t]) + "###sw_tab_" + std::to_string(t);
+            if (ImGui::Button(tlabel.c_str(), ImVec2(tab_w, tab_h))) {
                 g_switch_tab = t;
                 controls_editor::stop();
                 g_focus_tab_body = true;
             }
-            ImGui::PopItemFlag();
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(2);
         }
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.16f, 0.22f, 1.0f));
+        if (ImGui::Button("R###sw_next_tab", ImVec2(lr_w, tab_h)) && !controls_editor::busy()) {
+            g_switch_tab = (g_switch_tab + 1) % 4;
+            controls_editor::stop();
+            g_focus_tab_body = true;
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopItemFlag();
         ImGui::Separator();
 
         settings::Settings& settings = player_options::current();
         bool changed = false;
         const bool focus_first = std::exchange(g_focus_tab_body, false);
-        const float footer_h = theme::px(76);
+        const float footer_h = theme::px(90);
 
-        if (ImGui::BeginChild("##sw_body", ImVec2(0, -footer_h), ImGuiChildFlags_None)) {
+        // NavFlattened lets D-Pad / Stick Down seamlessly reach Hide Menu & Quit the game below!
+        if (ImGui::BeginChild("##sw_body", ImVec2(0, -footer_h), ImGuiChildFlags_NavFlattened)) {
+            g_body_min = ImGui::GetWindowPos();
+            g_body_max = ImVec2(g_body_min.x + ImGui::GetWindowSize().x, g_body_min.y + ImGui::GetWindowSize().y);
+            if (g_touch_scroll_dy != 0.f) {
+                const float dy = std::exchange(g_touch_scroll_dy, 0.f);
+                ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - dy, 0.f, ImGui::GetScrollMaxY()));
+            }
+            if (g_rstick_scroll_vy != 0.f && !g_asking_to_quit) {
+                ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + g_rstick_scroll_vy * theme::px(14.f), 0.f,
+                                             ImGui::GetScrollMaxY()));
+            }
+            if (focus_first) {
+                ImGui::SetScrollY(0.f);
+            }
+
             if (g_switch_tab == 0) {
-                // Tab 0: Display, Audio & Language (Switch-only relevant options)
+                // Tab 0: Display, Audio & Language
                 if (ImGui::BeginTable("##sw_opts", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                    ImGui::TableSetupColumn("lbl", ImGuiTableColumnFlags_WidthStretch, 0.58f);
-                    ImGui::TableSetupColumn("ctl", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                    ImGui::TableSetupColumn("lbl", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                    ImGui::TableSetupColumn("ctl", ImGuiTableColumnFlags_WidthStretch, 0.44f);
 
                     bool wide = settings.flag(settings::WIDESCREEN, true);
                     if (switch_toggle_row("wide", text(Text::Widescreen), text(Text::WidescreenHint), &wide, focus_first)) {
@@ -682,8 +787,8 @@ void draw_switch_menu(ImVec2 window) {
             } else if (g_switch_tab == 1) {
                 // Tab 1: Mods
                 if (ImGui::BeginTable("##sw_mods", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                    ImGui::TableSetupColumn("lbl", ImGuiTableColumnFlags_WidthStretch, 0.62f);
-                    ImGui::TableSetupColumn("ctl", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+                    ImGui::TableSetupColumn("lbl", ImGuiTableColumnFlags_WidthStretch, 0.60f);
+                    ImGui::TableSetupColumn("ctl", ImGuiTableColumnFlags_WidthStretch, 0.40f);
                     bool first = focus_first;
                     for (const std::string& id : native_mods::compiled_in()) {
                         if (id == settings::CHEATS_MOD) continue;
@@ -712,8 +817,8 @@ void draw_switch_menu(ImVec2 window) {
                 ImGui::TextColored(RESTART_COLOR, "%s", text(Text::NeedsRestart));
                 ImGui::Spacing();
                 if (ImGui::BeginTable("##sw_cheats", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                    ImGui::TableSetupColumn("lbl", ImGuiTableColumnFlags_WidthStretch, 0.62f);
-                    ImGui::TableSetupColumn("ctl", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+                    ImGui::TableSetupColumn("lbl", ImGuiTableColumnFlags_WidthStretch, 0.60f);
+                    ImGui::TableSetupColumn("ctl", ImGuiTableColumnFlags_WidthStretch, 0.40f);
                     struct CheatRow { const char* key; Text name; Text hint; };
                     const CheatRow rows[] = {
                         {"infiniteStamina", Text::CheatInfiniteStamina, Text::CheatInfiniteStaminaHint},
@@ -747,15 +852,25 @@ void draw_switch_menu(ImVec2 window) {
         if (player_options::restart_pending()) {
             ImGui::TextColored(RESTART_COLOR, "%s", text(Text::RestartPending));
         } else {
-            ImGui::TextDisabled("%s", text(Text::MenuOpenNote));
+            ImGui::TextDisabled("L/R: Tabs  |  Stick/D-Pad: Move  |  A: Select  |  B/-: Close  |  +: Quit  |  Touch: Tap & Drag");
         }
-        if (ImGui::Button(text(Text::HideMenu), ImVec2(theme::px(180), 0))) {
+        ImGui::Spacing();
+        const float foot_btn_w = std::min(theme::px(240), (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f);
+        const float foot_btn_h = theme::px(42);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.42f, 0.68f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.52f, 0.80f, 1.0f));
+        if (ImGui::Button((std::string(text(Text::HideMenu)) + "###sw_hide").c_str(), ImVec2(foot_btn_w, foot_btn_h))) {
             close();
         }
-        ImGui::SameLine();
-        if (ImGui::Button(text(Text::QuitGame), ImVec2(theme::px(180), 0))) {
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + style.ItemSpacing.x,
+                                 ImGui::GetWindowContentRegionMax().x - foot_btn_w));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.16f, 0.16f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.82f, 0.22f, 0.22f, 1.0f));
+        if (ImGui::Button((std::string(text(Text::QuitGame)) + "###sw_quit").c_str(), ImVec2(foot_btn_w, foot_btn_h))) {
             g_asking_to_quit = true;
         }
+        ImGui::PopStyleColor(2);
     }
     ImGui::End();
     ImGui::PopStyleColor(3);
@@ -811,54 +926,131 @@ void before_frame() {
 #if defined(__SWITCH__)
     const bool l_btn = gamepad != nullptr && SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
     const bool r_btn = gamepad != nullptr && SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    const bool start_btn = gamepad != nullptr && SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_START);
     g_l_pressed = l_btn && !g_l_held;
     g_r_pressed = r_btn && !g_r_held;
+    g_start_pressed = start_btn && !g_start_held;
     g_l_held = l_btn;
     g_r_held = r_btn;
+    g_start_held = start_btn;
 
-    // Feed Switch controller state directly into Dear ImGui (since Switch SDL3 shim has no ImGui SDL3 backend)
+    // Feed Switch controller + touchscreen directly into Dear ImGui
     if (ImGui::GetCurrentContext() != nullptr) {
         ImGuiIO& io = ImGui::GetIO();
         io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
         const bool feed = g_open && gamepad != nullptr && !controls_editor::busy();
         if (feed) {
             g_gamepad_fed = true;
-            io.AddKeyEvent(ImGuiKey_GamepadDpadUp, SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP));
-            io.AddKeyEvent(ImGuiKey_GamepadDpadDown, SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN));
-            io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT));
-            io.AddKeyEvent(ImGuiKey_GamepadDpadRight, SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT));
+            // Crisp dominant-axis Left Stick with hysteresis merged directly into D-Pad navigation
+            const float fx = static_cast<float>(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX)) / 32767.f;
+            const float fy = static_cast<float>(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY)) / 32767.f;
+            const float ax = std::fabs(fx);
+            const float ay = std::fabs(fy);
+            constexpr float STICK_ON = 0.36f;
+            constexpr float STICK_OFF = 0.22f;
+            const float mag = std::max(ax, ay);
+            if (mag < STICK_OFF) {
+                g_stick_dir = 0;
+            } else if (mag >= STICK_ON) {
+                if (ay >= ax * 1.15f) {
+                    g_stick_dir = (fy < 0.f) ? 1 : 2;
+                } else if (ax >= ay * 1.15f) {
+                    g_stick_dir = (fx < 0.f) ? 3 : 4;
+                } else if (g_stick_dir == 0) {
+                    g_stick_dir = (ay >= ax) ? ((fy < 0.f) ? 1 : 2) : ((fx < 0.f) ? 3 : 4);
+                }
+            }
+
+            // Right Stick Y smoothly scrolls long lists (Mods / Controls)
+            const float rfy = static_cast<float>(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTY)) / 32767.f;
+            if (std::fabs(rfy) > 0.28f) {
+                g_rstick_scroll_vy = (rfy > 0.f ? (rfy - 0.28f) : (rfy + 0.28f)) / 0.72f;
+            } else {
+                g_rstick_scroll_vy = 0.f;
+            }
+
+            const bool nav_up = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP) || (g_stick_dir == 1);
+            const bool nav_dn = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || (g_stick_dir == 2);
+            const bool nav_lt = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT) || (g_stick_dir == 3);
+            const bool nav_rt = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || (g_stick_dir == 4);
+
+            io.AddKeyEvent(ImGuiKey_GamepadDpadUp, nav_up);
+            io.AddKeyEvent(ImGuiKey_GamepadDpadDown, nav_dn);
+            io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, nav_lt);
+            io.AddKeyEvent(ImGuiKey_GamepadDpadRight, nav_rt);
             io.AddKeyEvent(ImGuiKey_GamepadFaceDown, SDL_GetGamepadButton(gamepad, game_a_button()));
             io.AddKeyEvent(ImGuiKey_GamepadFaceRight, b);
             io.AddKeyEvent(ImGuiKey_GamepadL1, l_btn);
             io.AddKeyEvent(ImGuiKey_GamepadR1, r_btn);
-
-            const auto stick_analog = [](Sint16 raw, bool neg) -> float {
-                float v = static_cast<float>(raw) / 32767.f;
-                if (neg) v = -v;
-                constexpr float DZ = 0.25f;
-                return v > DZ ? std::min(1.f, (v - DZ) / (1.f - DZ)) : 0.f;
-            };
-            const Sint16 lx = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX);
-            const Sint16 ly = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY);
-            const float sl = stick_analog(lx, true);
-            const float sr = stick_analog(lx, false);
-            const float su = stick_analog(ly, true);
-            const float sd = stick_analog(ly, false);
-            io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft, sl > 0.f, sl);
-            io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, sr > 0.f, sr);
-            io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp, su > 0.f, su);
-            io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown, sd > 0.f, sd);
         } else if (g_gamepad_fed) {
             g_gamepad_fed = false;
+            g_stick_dir = 0;
+            g_rstick_scroll_vy = 0.f;
             for (const ImGuiKey k : {ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadDpadLeft,
                                      ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadFaceDown, ImGuiKey_GamepadFaceRight,
                                      ImGuiKey_GamepadL1, ImGuiKey_GamepadR1}) {
                 io.AddKeyEvent(k, false);
             }
-            for (const ImGuiKey k : {ImGuiKey_GamepadLStickLeft, ImGuiKey_GamepadLStickRight,
-                                     ImGuiKey_GamepadLStickUp, ImGuiKey_GamepadLStickDown}) {
-                io.AddKeyAnalogEvent(k, false, 0.f);
+        }
+
+        // Full Switch touchscreen support (tap anywhere + vertical drag-scroll inside tab body)
+        if (g_open) {
+            float raw_x = 0.f, raw_y = 0.f;
+            const bool touching = hmmmgc_switch_read_touch(&raw_x, &raw_y);
+            const float dw = io.DisplaySize.x > 0.f ? io.DisplaySize.x : 1280.f;
+            const float dh = io.DisplaySize.y > 0.f ? io.DisplaySize.y : 720.f;
+            const float mx = (raw_x / 1280.f) * dw;
+            const float my = (raw_y / 720.f) * dh;
+            if (touching) {
+                g_touch_fed = true;
+                g_touch_clear_pos = false;
+                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                if (!g_touch_down) {
+                    g_touch_down = true;
+                    g_touch_dragging = false;
+                    g_touch_in_body = (!g_asking_to_quit && mx >= g_body_min.x && mx <= g_body_max.x &&
+                                       my >= g_body_min.y && my <= g_body_max.y);
+                    g_touch_start_y = my;
+                    g_touch_prev_y = my;
+                    g_touch_last_x = mx;
+                    g_touch_last_y = my;
+                    io.AddMousePosEvent(mx, my);
+                    io.AddMouseButtonEvent(0, true);
+                } else {
+                    if (!g_touch_dragging && g_touch_in_body && std::fabs(my - g_touch_start_y) > theme::px(14)) {
+                        g_touch_dragging = true;
+                        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                        io.AddMouseButtonEvent(0, false);
+                    }
+                    if (g_touch_dragging) {
+                        g_touch_scroll_dy += (my - g_touch_prev_y);
+                    } else {
+                        io.AddMousePosEvent(mx, my);
+                    }
+                    g_touch_prev_y = my;
+                    g_touch_last_x = mx;
+                    g_touch_last_y = my;
+                }
+            } else if (g_touch_down) {
+                if (!g_touch_dragging) {
+                    io.AddMousePosEvent(g_touch_last_x, g_touch_last_y);
+                    io.AddMouseButtonEvent(0, false);
+                    g_touch_clear_pos = true;
+                }
+                g_touch_down = false;
+                g_touch_dragging = false;
+            } else if (g_touch_clear_pos) {
+                io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                g_touch_clear_pos = false;
             }
+        } else if (g_touch_fed) {
+            g_touch_fed = false;
+            g_touch_down = false;
+            g_touch_dragging = false;
+            g_touch_clear_pos = false;
+            g_touch_scroll_dy = 0.f;
+            io.AddMouseButtonEvent(0, false);
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         }
     }
 #endif

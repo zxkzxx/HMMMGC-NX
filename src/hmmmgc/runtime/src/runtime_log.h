@@ -18,9 +18,18 @@ namespace runtime_log {
 #endif
 
 inline void write(const char* level, const char* area, const char* format, va_list arguments) {
+#if defined(__SWITCH__) || defined(HMMMGC_SWITCH)
+    static bool s_buf_init = false;
+    if (!s_buf_init) [[unlikely]] {
+        s_buf_init = true;
+        static char s_stderr_buf[65536];
+        std::setvbuf(stderr, s_stderr_buf, _IOFBF, sizeof(s_stderr_buf));
+    }
+#endif
     std::fprintf(stderr, "[%s] %s: ", level, area);
     std::vfprintf(stderr, format, arguments);
     std::fputc('\n', stderr);
+    if (level[0] == 'e') std::fflush(stderr);
 }
 
 RUNTIME_LOG_PRINTF_FORMAT(2, 3) inline void info(const char* area, const char* format, ...) {

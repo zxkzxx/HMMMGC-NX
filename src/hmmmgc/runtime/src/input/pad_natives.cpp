@@ -21,7 +21,14 @@
 #include <SDL3/SDL_scancode.h>
 #include <dolphin/pad.h>
 
+#include <chrono>
 #include <cstdint>
+static double g_prof_pad_ms = 0.0, g_prof_pad_max_ms = 0.0;
+extern "C" double hmmmgc_take_pad_ms(double* max_out) {
+    const double v = g_prof_pad_ms; g_prof_pad_ms = 0.0;
+    if (max_out) *max_out = g_prof_pad_max_ms; g_prof_pad_max_ms = 0.0;
+    return v;
+}
 
 namespace {
 

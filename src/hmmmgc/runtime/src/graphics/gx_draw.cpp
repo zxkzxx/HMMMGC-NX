@@ -1,11 +1,17 @@
+#include <atomic>
 #include <cstring>
 #include <chrono>
+extern "C" std::atomic<uint32_t> g_hmmmgc_xprof_phase;
+namespace { struct XProfPhaseGuard { uint32_t prev; explicit XProfPhaseGuard(uint32_t p) : prev(g_hmmmgc_xprof_phase.exchange(p, std::memory_order_relaxed)) {} ~XProfPhaseGuard() { g_hmmmgc_xprof_phase.store(prev, std::memory_order_relaxed); } }; }
 // See gx_draw.h. Display list commands as YAGCD (section 5.11, "GX FIFO commands") lists
 // them.
 
 #include "graphics/gx_draw.h"
 
+#include "graphics/aurora_host.h"
 #include "graphics/vertex_layout.h"
+#include "hardware/hardware_registers.h"
+#include <cstdlib>
 #include "guest_memory.h"
 #include "runtime_log.h"
 
@@ -22,6 +28,12 @@
 namespace aurora::gx::fifo {
 bool submit_raw_draw(GXPrimitive primitive, GXVtxFmt vertex_format, const uint8_t* vertices, uint16_t vertex_count,
                      uint32_t vertex_bytes);
+namespace detail {
+extern bool sInDisplayList;
+extern uint8_t* sDlBuffer;
+extern uint32_t sDlSize;
+extern uint32_t sDlWritePos;
+}  // namespace detail
 }
 
 namespace gx_draw {
@@ -50,14 +62,31 @@ struct OpenPrimitive {
     uint32_t primitive = 0;
     uint32_t vertex_format = 0;
     uint32_t vertex_count = 0;
-    // The size of its vertices in the current vertex layout. Only a primitive drawn right
-    // away has one: in a display list the layout is the one of the moment the list runs.
     uint32_t expected_bytes = 0;
-    std::vector<uint8_t> vertices;
+    uint8_t* vbuf = nullptr;
+    uint32_t vsize = 0;
+    uint32_t vcap = 0;
+    void ensure_cap(uint32_t need) {
+        if (need <= vcap) [[likely]] return;
+        uint32_t nc = vcap ? (vcap * 2u) : 8192u;
+        while (nc < need) nc *= 2u;
+        uint8_t* p = static_cast<uint8_t*>(std::realloc(vbuf, nc));
+        if (p) { vbuf = p; vcap = nc; }
+    }
+    inline void append_raw(const void* src, uint32_t n) {
+        if (vsize + n > vcap) [[unlikely]] ensure_cap(vsize + n);
+        std::memcpy(vbuf + vsize, src, n);
+        vsize += n;
+    }
 };
 OpenPrimitive g_primitive;
 static double g_prof_gx_ms = 0.0;
 static uint32_t g_prof_gx_calls = 0;
+static uint32_t g_prof_dl_hits = 0;
+static uint32_t g_prof_dl_misses = 0;
+static uint32_t g_prof_dl_miss_qsig = 0;
+static uint32_t g_prof_dl_miss_new = 0;
+static uint32_t g_prof_prim_calls = 0;
 struct ScopedGxTimer {
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     ~ScopedGxTimer() {
@@ -71,13 +100,15 @@ struct ScopedGxTimer {
 struct RecordedPrimitive {
     uint32_t vertex_format = 0;
     uint32_t vertex_count = 0;
-    std::vector<uint8_t> vertices;
+    uint32_t offset = 0;
+    uint32_t byte_size = 0;
 };
 
 // The display list being recorded (between GXBeginDisplayList and GXEndDisplayList).
 struct Recording {
     bool active = false;
     uint32_t guest_address = 0;
+    uint32_t prim_dl_start = 0;
     std::vector<RecordedPrimitive> primitives;
 };
 Recording g_recording;
@@ -124,22 +155,45 @@ void add_vertex_spans(uint32_t vertex_format, const vertex_layout::HighestIndice
     }
 }
 
-// Tells aurora where each used array is and how much of it the draws read.
-void publish_arrays(const ArraySpans& spans) {
-    for (uint32_t attribute = 0; attribute < vertex_layout::ARRAY_COUNT; ++attribute) {
-        if (spans[attribute] == 0) {
-            continue;
-        }
+struct PublishedArray {
+    uint32_t address = 0;
+    uint32_t size = 0;
+    uint32_t stride = 0;
+};
+std::array<PublishedArray, vertex_layout::ARRAY_COUNT> g_published_arrays{};
+
+inline uint32_t compute_used_mask(const ArraySpans& spans) {
+    uint32_t mask = 0;
+    for (uint32_t a = 0; a < vertex_layout::ARRAY_COUNT; ++a) {
+        if (spans[a] != 0) mask |= (1u << a);
+    }
+    return mask;
+}
+
+void publish_arrays_masked(const ArraySpans& spans, uint32_t mask) {
+    while (mask != 0) {
+        const uint32_t attribute = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= (mask - 1u);
+        const uint32_t need = spans[attribute];
         const uint32_t address = vertex_layout::array_address(attribute);
         const uint32_t stride = vertex_layout::array_stride(attribute);
-        const uint8_t* data = guest_memory::host_pointer(address, spans[attribute]);
-        if (data == nullptr || stride > LARGEST_ARRAY_STRIDE) {
-            runtime_log::warning("gx", "array %u at 0x%08X (stride %u, %u bytes) cannot be given to aurora", attribute,
-                                 address, stride, spans[attribute]);
+        PublishedArray& prev = g_published_arrays[attribute];
+        if (prev.address == address && prev.stride == stride && prev.size >= need && prev.size != 0) {
             continue;
         }
-        GXSetArray(static_cast<GXAttr>(attribute), data, spans[attribute], static_cast<u8>(stride), false);
+        const uint8_t* data = guest_memory::host_pointer(address, need);
+        if (data == nullptr || stride > LARGEST_ARRAY_STRIDE) [[unlikely]] {
+            runtime_log::warning("gx", "array %u at 0x%08X (stride %u, %u bytes) cannot be given to aurora", attribute,
+                                 address, stride, need);
+            continue;
+        }
+        prev = {address, need, stride};
+        GXSetArray(static_cast<GXAttr>(attribute), data, need, static_cast<u8>(stride), false);
     }
+}
+
+void publish_arrays(const ArraySpans& spans) {
+    publish_arrays_masked(spans, compute_used_mask(spans));
 }
 
 // Walks a display list from the game's files for the arrays its draws and its indexed
@@ -162,10 +216,12 @@ bool find_display_list_spans(const uint8_t* list, uint32_t size, ArraySpans& spa
             if (offset + bytes > size) {
                 return false;
             }
-            vertex_layout::HighestIndices highest;
-            highest.fill(-1);
-            vertex_layout::find_highest_indices(vertex_format, list + offset, vertex_count, highest);
-            add_vertex_spans(vertex_format, highest, spans);
+            if (vertex_layout::has_indexed_attributes()) {
+                vertex_layout::HighestIndices highest;
+                highest.fill(-1);
+                vertex_layout::find_highest_indices(vertex_format, list + offset, vertex_count, highest);
+                add_vertex_spans(vertex_format, highest, spans);
+            }
             offset += bytes;
             continue;
         }
@@ -213,15 +269,19 @@ bool find_display_list_spans(const uint8_t* list, uint32_t size, ArraySpans& spa
 // The arrays that the primitives of a recorded display list read, in the vertex layout
 // that the list runs with. A primitive whose vertices do not fit that layout is left out
 // (aurora reports the list as it reads it).
-void add_recorded_spans(const std::vector<RecordedPrimitive>& primitives, ArraySpans& spans) {
+void add_recorded_spans(const uint8_t* list, uint32_t list_size, const std::vector<RecordedPrimitive>& primitives, ArraySpans& spans) {
+    if (!vertex_layout::has_indexed_attributes()) return;
     for (const RecordedPrimitive& primitive : primitives) {
+        if (primitive.offset > list_size || primitive.byte_size > list_size - primitive.offset) {
+            continue;
+        }
         const uint32_t bytes = primitive.vertex_count * vertex_layout::vertex_size(primitive.vertex_format);
-        if (bytes != primitive.vertices.size()) {
+        if (bytes != primitive.byte_size) {
             continue;
         }
         vertex_layout::HighestIndices highest;
         highest.fill(-1);
-        vertex_layout::find_highest_indices(primitive.vertex_format, primitive.vertices.data(), primitive.vertex_count,
+        vertex_layout::find_highest_indices(primitive.vertex_format, list + primitive.offset, primitive.vertex_count,
                                             highest);
         add_vertex_spans(primitive.vertex_format, highest, spans);
     }
@@ -236,24 +296,25 @@ void write_commands(const uint8_t* bytes, size_t size) {
 }
 
 
-/* HMMMGC_DL_SPAN_CACHE */
+/* HMMMGC_DL_SPAN_CACHE2 */
 struct CachedDlSpan {
+    uint32_t guest_address = 0;
     uint32_t size = 0;
     uint64_t layout_sig = 0;
     uint64_t quick_sig = 0;
+    uint32_t used_mask = 0;
     ArraySpans spans{};
 };
-std::unordered_map<uint32_t, CachedDlSpan> g_dl_span_cache;
-inline uint64_t current_dl_layout_sig() {
-    uint64_t h = 14695981039346656037ull;
-    auto mix = [&](uint32_t v) { h ^= v; h *= 1099511628211ull; };
-    for (uint32_t f = 0; f < 8; ++f) mix(vertex_layout::vertex_size(f));
-    for (uint32_t a = 0; a < vertex_layout::ARRAY_COUNT; ++a) {
-        mix(vertex_layout::array_stride(a));
-        mix(vertex_layout::array_element_size(0, a));
-    }
-    return h;
+constexpr uint32_t DL_FAST_SLOTS = 1024;
+std::array<CachedDlSpan, DL_FAST_SLOTS> g_dl_fast_cache{};
+std::unordered_map<uint64_t, CachedDlSpan> g_dl_span_cache;
+inline uint64_t dl_cache_key(uint32_t addr, uint32_t size, uint64_t lsig) {
+    return (uint64_t{addr} * 0x9E3779B97F4A7C15ull) ^ (uint64_t{size} * 0xBF58476D1CE4E5B9ull) ^ lsig;
 }
+inline uint32_t dl_fast_slot(uint64_t k) {
+    return static_cast<uint32_t>((k ^ (k >> 17) ^ (k >> 34)) & (DL_FAST_SLOTS - 1u));
+}
+inline uint64_t current_dl_layout_sig() { return vertex_layout::layout_generation(); }
 inline uint64_t quick_dl_sig(const uint8_t* list, uint32_t size) {
     if (size < 8) {
         uint64_t v = size;
@@ -275,30 +336,34 @@ void begin_primitive(uint32_t primitive, uint32_t vertex_format, uint32_t vertex
     g_primitive.primitive = primitive;
     g_primitive.vertex_format = vertex_format & VERTEX_FORMAT_MASK;
     g_primitive.vertex_count = vertex_count;
-    g_primitive.vertices.clear();
     if (g_recording.active) {
-        // In a display list the vertices are only bytes: the GPU reads them with the
-        // vertex layout of the moment the list runs, which the game may not have set yet
-        // (it records the lists of its models when it loads them). aurora writes the draw
-        // command, after any state the game changed before it; the vertices follow.
         g_primitive.expected_bytes = 0;
         GXBegin(static_cast<GXPrimitive>(primitive), static_cast<GXVtxFmt>(g_primitive.vertex_format),
                 static_cast<u16>(vertex_count));
+        g_recording.prim_dl_start = aurora::gx::fifo::detail::sDlWritePos;
         return;
     }
+    g_primitive.vsize = 0;
     g_primitive.expected_bytes = vertex_count * vertex_layout::vertex_size(g_primitive.vertex_format);
+    g_primitive.ensure_cap(g_primitive.expected_bytes ? g_primitive.expected_bytes : 4096u);
 }
 
 void write_to_pipe(const uint8_t* bytes, uint32_t size) {
+    if (g_recording.active) [[likely]] {
+        uint8_t* buf = aurora::gx::fifo::detail::sDlBuffer;
+        const uint32_t pos = aurora::gx::fifo::detail::sDlWritePos;
+        if (buf != nullptr && size <= aurora::gx::fifo::detail::sDlSize - pos) [[likely]] {
+            std::memcpy(buf + pos, bytes, size);
+            aurora::gx::fifo::detail::sDlWritePos = pos + size;
+        }
+        return;
+    }
     if (!g_primitive.open) {
-        // Not vertex data: a command that the game writes by itself. aurora's command
-        // processor reads it like the GPU would.
         write_commands(bytes, size);
         return;
     }
-    g_primitive.vertices.insert(g_primitive.vertices.end(), bytes, bytes + size);
-    if (!g_recording.active && g_primitive.expected_bytes != 0 &&
-        g_primitive.vertices.size() >= g_primitive.expected_bytes) {
+    g_primitive.append_raw(bytes, size);
+    if (g_primitive.expected_bytes != 0 && g_primitive.vsize >= g_primitive.expected_bytes) {
         finish_primitive();
     }
 }
@@ -307,33 +372,33 @@ void finish_primitive() {
     if (!g_primitive.open) {
         return;
     }
-    ScopedGxTimer _gx_t;
-    if (false) {
-        return;
-    }
+    ++g_prof_gx_calls;
     g_primitive.open = false;
     if (g_recording.active) {
-        write_commands(g_primitive.vertices.data(), g_primitive.vertices.size());
+        const uint32_t end_pos = aurora::gx::fifo::detail::sDlWritePos;
         GXEnd();
+        const uint32_t byte_size = (end_pos >= g_recording.prim_dl_start) ? (end_pos - g_recording.prim_dl_start) : 0u;
         g_recording.primitives.push_back(
-            {g_primitive.vertex_format, g_primitive.vertex_count, std::move(g_primitive.vertices)});
-        g_primitive.vertices = {};
+            {g_primitive.vertex_format, g_primitive.vertex_count, g_recording.prim_dl_start, byte_size});
         return;
     }
-    if (g_primitive.expected_bytes == 0 || g_primitive.vertices.size() != g_primitive.expected_bytes) {
-        runtime_log::warning("gx", "a primitive of %u vertices got %zu bytes instead of %u; it is not drawn",
-                             g_primitive.vertex_count, g_primitive.vertices.size(), g_primitive.expected_bytes);
+    if (g_primitive.expected_bytes == 0 || g_primitive.vsize != g_primitive.expected_bytes) {
+        runtime_log::warning("gx", "a primitive of %u vertices got %u bytes instead of %u; it is not drawn",
+                             g_primitive.vertex_count, g_primitive.vsize, g_primitive.expected_bytes);
         return;
     }
-    vertex_layout::HighestIndices highest;
-    highest.fill(-1);
-    vertex_layout::find_highest_indices(g_primitive.vertex_format, g_primitive.vertices.data(),
-                                        g_primitive.vertex_count, highest);
-    ArraySpans spans{};
-    add_vertex_spans(g_primitive.vertex_format, highest, spans);
-    publish_arrays(spans);
+    ++g_prof_prim_calls;
+    if (vertex_layout::has_indexed_attributes()) {
+        vertex_layout::HighestIndices highest;
+        highest.fill(-1);
+        vertex_layout::find_highest_indices(g_primitive.vertex_format, g_primitive.vbuf,
+                                            g_primitive.vertex_count, highest);
+        ArraySpans spans{};
+        add_vertex_spans(g_primitive.vertex_format, highest, spans);
+        publish_arrays(spans);
+    }
     aurora::gx::fifo::submit_raw_draw(static_cast<GXPrimitive>(g_primitive.primitive),
-                                      static_cast<GXVtxFmt>(g_primitive.vertex_format), g_primitive.vertices.data(),
+                                      static_cast<GXVtxFmt>(g_primitive.vertex_format), g_primitive.vbuf,
                                       static_cast<uint16_t>(g_primitive.vertex_count), g_primitive.expected_bytes);
 }
 
@@ -351,53 +416,209 @@ uint32_t end_display_list() {
     g_recording.active = false;
     const uint8_t* list = guest_memory::host_pointer(g_recording.guest_address, size);
     if (list != nullptr) {
-        g_recorded_display_lists[g_recording.guest_address] = {size, fingerprint(list, size),
-                                                               std::move(g_recording.primitives)};
+        if (g_recorded_display_lists.size() > 2048) g_recorded_display_lists.clear();
+        RecordedList& entry = g_recorded_display_lists[g_recording.guest_address];
+        entry.size = size;
+        entry.fingerprint = quick_dl_sig(list, size);
+        entry.primitives.assign(g_recording.primitives.begin(), g_recording.primitives.end());
     }
-    g_recording.primitives = {};
+    g_recording.primitives.clear();
     return size;
 }
 
 void call_display_list(uint32_t guest_address, uint32_t size) {
-    ScopedGxTimer _gx_t;
+    XProfPhaseGuard _xpg(1u);
+    ++g_prof_gx_calls;
     finish_primitive();
     const uint8_t* list = guest_memory::host_pointer(guest_address, size);
-    if (list == nullptr) {
+    if (list == nullptr) [[unlikely]] {
         runtime_log::warning("gx", "display list at 0x%08X (%u bytes) is not in memory", guest_address, size);
         return;
     }
     const uint64_t lsig = current_dl_layout_sig();
     const uint64_t qsig = quick_dl_sig(list, size);
-    auto itc = g_dl_span_cache.find(guest_address);
-    if (itc != g_dl_span_cache.end() && itc->second.size == size &&
-        itc->second.layout_sig == lsig && itc->second.quick_sig == qsig) {
-        publish_arrays(itc->second.spans);
+    const uint64_t ckey = dl_cache_key(guest_address, size, lsig);
+    CachedDlSpan& fast = g_dl_fast_cache[dl_fast_slot(ckey)];
+    if (fast.guest_address == guest_address && fast.size == size &&
+        fast.layout_sig == lsig && fast.quick_sig == qsig) [[likely]] {
+        ++g_prof_dl_hits;
+        publish_arrays_masked(fast.spans, fast.used_mask);
+        GXCallDisplayList(list, size);
+        return;
+    }
+    auto itc = g_dl_span_cache.find(ckey);
+    const bool key_matched = (itc != g_dl_span_cache.end() && itc->second.guest_address == guest_address &&
+                              itc->second.size == size && itc->second.layout_sig == lsig);
+    if (key_matched && itc->second.quick_sig == qsig) {
+        ++g_prof_dl_hits;
+        fast = itc->second;
+        publish_arrays_masked(fast.spans, fast.used_mask);
     } else {
+        ++g_prof_dl_misses;
+        if (key_matched) ++g_prof_dl_miss_qsig; else ++g_prof_dl_miss_new;
         ArraySpans spans{};
         bool cacheable = true;
-        const auto recorded = g_recorded_display_lists.find(guest_address);
-        if (recorded != g_recorded_display_lists.end() &&
-            (recorded->second.size != size || recorded->second.fingerprint != fingerprint(list, size))) {
-            g_recorded_display_lists.erase(recorded);
-            cacheable = find_display_list_spans(list, size, spans);
-        } else if (recorded != g_recorded_display_lists.end()) {
-            add_recorded_spans(recorded->second.primitives, spans);
+        if (!g_recorded_display_lists.empty()) {
+            const auto recorded = g_recorded_display_lists.find(guest_address);
+            if (recorded != g_recorded_display_lists.end()) {
+                if (recorded->second.size != size || recorded->second.fingerprint != qsig) {
+                    g_recorded_display_lists.erase(recorded);
+                    cacheable = find_display_list_spans(list, size, spans);
+                } else {
+                    add_recorded_spans(list, size, recorded->second.primitives, spans);
+                }
+            } else {
+                cacheable = find_display_list_spans(list, size, spans);
+            }
         } else {
             cacheable = find_display_list_spans(list, size, spans);
         }
+        const uint32_t mask = compute_used_mask(spans);
         if (cacheable) {
-            if (g_dl_span_cache.size() > 4096) g_dl_span_cache.clear();
-            g_dl_span_cache[guest_address] = {size, lsig, qsig, spans};
+            CachedDlSpan entry{guest_address, size, lsig, qsig, mask, spans};
+            if (key_matched) {
+                itc->second = entry;
+            } else {
+                if (g_dl_span_cache.size() > 4096) g_dl_span_cache.clear();
+                g_dl_span_cache.emplace(ckey, entry);
+            }
+            fast = entry;
         }
-        publish_arrays(spans);
+        publish_arrays_masked(spans, mask);
     }
     GXCallDisplayList(list, size);
 }
 
+void reset_published_arrays() { g_published_arrays.fill({}); }
 
 double take_prof_ms(uint32_t* calls_out) {
     const double v = g_prof_gx_ms; g_prof_gx_ms = 0.0;
     if (calls_out) *calls_out = g_prof_gx_calls; g_prof_gx_calls = 0;
     return v;
 }
+void take_prof_breakdown(uint32_t* hits, uint32_t* misses, uint32_t* prims) {
+    if (hits) *hits = g_prof_dl_hits; g_prof_dl_hits = 0;
+    if (misses) *misses = g_prof_dl_misses; g_prof_dl_misses = 0;
+    if (prims) *prims = g_prof_prim_calls; g_prof_prim_calls = 0;
+}
+extern "C" void hmmmgc_take_dl_miss_kind(uint32_t* q_out, uint32_t* n_out) {
+    if (q_out) *q_out = g_prof_dl_miss_qsig;
+    if (n_out) *n_out = g_prof_dl_miss_new;
+    g_prof_dl_miss_qsig = 0;
+    g_prof_dl_miss_new = 0;
+}
 }  // namespace gx_draw
+
+// HMMMGC_PERF_DLFAST: zero-copy direct write-gather pipe entry points
+extern "C" void GX_HLE_FIFO_Write8(uint8_t value) {
+    if (gx_draw::g_recording.active) [[likely]] {
+        uint8_t* buf = aurora::gx::fifo::detail::sDlBuffer;
+        const uint32_t pos = aurora::gx::fifo::detail::sDlWritePos;
+        if (buf != nullptr && pos < aurora::gx::fifo::detail::sDlSize) [[likely]] {
+            buf[pos] = value;
+            aurora::gx::fifo::detail::sDlWritePos = pos + 1u;
+        }
+        return;
+    }
+    if (gx_draw::g_primitive.open) [[likely]] {
+        gx_draw::g_primitive.append_raw(&value, 1u);
+        if (gx_draw::g_primitive.expected_bytes != 0 && gx_draw::g_primitive.vsize >= gx_draw::g_primitive.expected_bytes) {
+            gx_draw::finish_primitive();
+        }
+        return;
+    }
+    if (!aurora_host::is_initialized()) [[unlikely]] { hardware_registers::write_to_gather_pipe(&value, 1u); return; }
+    GXCmd1u8(value);
+}
+
+extern "C" void GX_HLE_FIFO_Write16(uint16_t value) {
+    const uint16_t be = __builtin_bswap16(value);
+    if (gx_draw::g_recording.active) [[likely]] {
+        uint8_t* buf = aurora::gx::fifo::detail::sDlBuffer;
+        const uint32_t pos = aurora::gx::fifo::detail::sDlWritePos;
+        if (buf != nullptr && 2u <= aurora::gx::fifo::detail::sDlSize - pos) [[likely]] {
+            std::memcpy(buf + pos, &be, 2u);
+            aurora::gx::fifo::detail::sDlWritePos = pos + 2u;
+        }
+        return;
+    }
+    if (gx_draw::g_primitive.open) [[likely]] {
+        gx_draw::g_primitive.append_raw(&be, 2u);
+        if (gx_draw::g_primitive.expected_bytes != 0 && gx_draw::g_primitive.vsize >= gx_draw::g_primitive.expected_bytes) {
+            gx_draw::finish_primitive();
+        }
+        return;
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&be);
+    if (!aurora_host::is_initialized()) [[unlikely]] { hardware_registers::write_to_gather_pipe(p, 2u); return; }
+    gx_draw::write_commands(p, 2u);
+}
+
+extern "C" void GX_HLE_FIFO_Write32(uint32_t value) {
+    const uint32_t be = __builtin_bswap32(value);
+    if (gx_draw::g_recording.active) [[likely]] {
+        uint8_t* buf = aurora::gx::fifo::detail::sDlBuffer;
+        const uint32_t pos = aurora::gx::fifo::detail::sDlWritePos;
+        if (buf != nullptr && 4u <= aurora::gx::fifo::detail::sDlSize - pos) [[likely]] {
+            std::memcpy(buf + pos, &be, 4u);
+            aurora::gx::fifo::detail::sDlWritePos = pos + 4u;
+        }
+        return;
+    }
+    if (gx_draw::g_primitive.open) [[likely]] {
+        gx_draw::g_primitive.append_raw(&be, 4u);
+        if (gx_draw::g_primitive.expected_bytes != 0 && gx_draw::g_primitive.vsize >= gx_draw::g_primitive.expected_bytes) {
+            gx_draw::finish_primitive();
+        }
+        return;
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&be);
+    if (!aurora_host::is_initialized()) [[unlikely]] { hardware_registers::write_to_gather_pipe(p, 4u); return; }
+    gx_draw::write_commands(p, 4u);
+}
+
+extern "C" void GX_HLE_FIFO_WriteFloat(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4u);
+    const uint32_t be = __builtin_bswap32(bits);
+    if (gx_draw::g_recording.active) [[likely]] {
+        uint8_t* buf = aurora::gx::fifo::detail::sDlBuffer;
+        const uint32_t pos = aurora::gx::fifo::detail::sDlWritePos;
+        if (buf != nullptr && 4u <= aurora::gx::fifo::detail::sDlSize - pos) [[likely]] {
+            std::memcpy(buf + pos, &be, 4u);
+            aurora::gx::fifo::detail::sDlWritePos = pos + 4u;
+        }
+        return;
+    }
+    if (gx_draw::g_primitive.open) [[likely]] {
+        gx_draw::g_primitive.append_raw(&be, 4u);
+        if (gx_draw::g_primitive.expected_bytes != 0 && gx_draw::g_primitive.vsize >= gx_draw::g_primitive.expected_bytes) {
+            gx_draw::finish_primitive();
+        }
+        return;
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&be);
+    if (!aurora_host::is_initialized()) [[unlikely]] { hardware_registers::write_to_gather_pipe(p, 4u); return; }
+    gx_draw::write_commands(p, 4u);
+}
+
+extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t size_bytes) {
+    if (gx_draw::g_recording.active) [[likely]] {
+        uint8_t* buf = aurora::gx::fifo::detail::sDlBuffer;
+        const uint32_t pos = aurora::gx::fifo::detail::sDlWritePos;
+        if (buf != nullptr && size_bytes <= aurora::gx::fifo::detail::sDlSize - pos) [[likely]] {
+            std::memcpy(buf + pos, data, size_bytes);
+            aurora::gx::fifo::detail::sDlWritePos = pos + size_bytes;
+        }
+        return;
+    }
+    if (gx_draw::g_primitive.open) [[likely]] {
+        gx_draw::g_primitive.append_raw(data, size_bytes);
+        if (gx_draw::g_primitive.expected_bytes != 0 && gx_draw::g_primitive.vsize >= gx_draw::g_primitive.expected_bytes) {
+            gx_draw::finish_primitive();
+        }
+        return;
+    }
+    if (!aurora_host::is_initialized()) [[unlikely]] { hardware_registers::write_to_gather_pipe(data, size_bytes); return; }
+    gx_draw::write_commands(data, size_bytes);
+}
