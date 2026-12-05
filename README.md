@@ -94,6 +94,6 @@ See `CREDITS.md` for full attribution, pinned upstream commits, and third-party 
 
 ## License
 
-Licensed under the **GNU General Public License v3.0** -- see `LICENSE` and `CREDITS.md`.
+Licensed under the **GNU General Public License v3.0**, see `LICENSE` and `CREDITS.md`.
 
 This project is an unofficial community port and is **not affiliated with, endorsed by, or associated with Marvelous Inc., Natsume Inc., or Nintendo**. All trademarks, copyrights, and game assets belong to their respective owners.
