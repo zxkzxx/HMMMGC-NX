@@ -10,7 +10,7 @@ Native Nintendo Switch port of **Harvest Moon: Magical Melody** (GameCube, NTSC-
 
 ## Features
 
-- **Native AArch64 static recompilation**: -- game code is translated to C++ ahead of time and runs natively on Switch with no emulator in between
+- **Native AArch64 static recompilation**: game code is translated to C++ ahead of time and runs natively on Switch with no emulator in between
 - **Native 720p (1280x720)** rendering via **deko3d** (`Aurora` GX backend)
 - **Native 30 FPS**
 - **Native AX DSP audio**
@@ -27,7 +27,7 @@ Native Nintendo Switch port of **Harvest Moon: Magical Melody** (GameCube, NTSC-
 
 ## In-Game Options Menu & Mods
 
-Press **`-` (Minus)** during gameplay to open or close the in-game Options Menu overlay (Dear ImGui). While the menu is open, the game does not receive controller input. Changes are saved automatically to `sdmc:/switch/hmmmgc-nx/settings.json`.
+Press **`-` (Minus)** during gameplay to open or close the in-game Options Menu overlay. While the menu is open, the game does not receive controller input. Changes are saved automatically to `sdmc:/switch/hmmmgc-nx/settings.json`.
 
 Available options include **Picture** (widescreen, FPS counter), **Volume**, **Language** (English, Spanish, French, German, or Italian dialogue from the disc), **Controls**, and **Mods**.
 
@@ -84,10 +84,10 @@ cmake --build switch/nro/build --target hmmmgc_nro -j 4
 ## Upstream Projects & Credits
 
 This port is built on top of existing open-source projects:
-- **[RodoLy/HMMMGC](https://github.com/RodoLy/HMMMGC)** -- Native PC runtime and mods for *Harvest Moon: Magical Melody* (GPL-3.0)
-- **[patchzyy/wiicompiled](https://github.com/patchzyy/wiicompiled)** -- PowerPC-to-C++ static translator and runtime ABI (GPL-3.0)
-- **[encounter/aurora](https://github.com/encounter/aurora)** -- GameCube/Wii GX, CARD, and PAD implementation (MIT)
-- **`deko` backend (adapted from SwitchWakerHD)** + **[deko3d](https://github.com/devkitPro/deko3d)** & **[uam](https://github.com/devkitPro/uam)** -- Native Switch GPU rendering & DKSH shader compilation
+- **[RodoLy/HMMMGC](https://github.com/RodoLy/HMMMGC)** Native PC runtime and mods for *Harvest Moon: Magical Melody* (GPL-3.0)
+- **[patchzyy/wiicompiled](https://github.com/patchzyy/wiicompiled)** PowerPC-to-C++ static translator and runtime ABI (GPL-3.0)
+- **[encounter/aurora](https://github.com/encounter/aurora)** GameCube/Wii GX, CARD, and PAD implementation (MIT)
+- **`deko` backend (adapted from SwitchWakerHD)** + **[deko3d](https://github.com/devkitPro/deko3d)** & **[uam](https://github.com/devkitPro/uam)** Native Switch GPU rendering & DKSH shader compilation
 - **[encounter/dawn](https://github.com/encounter/dawn)** (Tint WGSL -> GLSL), **SDL3** (with custom libnx shim), **Dear ImGui**, **xxHash**, **SQLite3**, and **devkitPro / libnx**
 
 See `CREDITS.md` for full attribution, pinned upstream commits, and third-party license notices.
