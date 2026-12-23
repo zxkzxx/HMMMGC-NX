@@ -1,0 +1,21 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Harvest Moon: Magical Melody",
+  "wikidata": "Q2291672",
+  "system": "GameCube",
+  "type": "recomp",
+  "status": "playable",
+  "targets": ["Switch"],
+  "approach": "PowerPC to C++ static recompilation via wiicompiled with Aurora GX and deko3d on Nintendo Switch",
+  "original": {
+    "region": "USA",
+    "serial": "G4AEE9"
+  },
+  "maintainers": [
+    {
+      "name": "zxkzxx",
+      "link": "https://github.com/zxkzxx"
+    }
+  ],
+  "notes": "Nintendo Switch port of HMMMGC (Harvest Moon: Magical Melody). Requires an uncompressed NTSC-U (G4AEE9) GameCube ISO or GCM."
+}
